@@ -1,0 +1,2237 @@
+export function getDesktopCrateFiles(): Record<string, string> {
+  return {
+    'crates/cleanquery-desktop/Cargo.toml': `[package]
+name = "cleanquery-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cleanquery-filescrub-desktop"
+path = "src/main.rs"
+
+[features]
+default = ["all-formats"]
+all-formats = ["cleanquery-formats/all-formats"]
+parquet-io = ["cleanquery-formats/parquet-io"]
+
+[dependencies]
+chrono.workspace = true
+cleanquery-audit = { path = "../cleanquery-audit" }
+cleanquery-config = { path = "../cleanquery-config" }
+cleanquery-core = { path = "../cleanquery-core" }
+cleanquery-engine = { path = "../cleanquery-engine" }
+cleanquery-formats = { path = "../cleanquery-formats" }
+cleanquery-rules = { path = "../cleanquery-rules" }
+eframe.workspace = true
+egui.workspace = true
+image.workspace = true
+rfd.workspace = true
+`,
+    'crates/cleanquery-desktop/src/main.rs': `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+
+use app::CleanQueryApp;
+use eframe::egui;
+
+fn load_window_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/logo_square.jpg");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
+fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("CleanQuery-FileScrub — Data Quality MDI Workbench")
+        .with_inner_size([1380.0, 840.0])
+        .with_min_inner_size([980.0, 640.0])
+        .with_maximized(true);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "CleanQuery-FileScrub",
+        options,
+        Box::new(|cc| Ok(Box::new(CleanQueryApp::new(cc)))),
+    )
+}
+`,
+    'crates/cleanquery-desktop/src/app.rs': `use chrono::Utc;
+use cleanquery_audit::{
+    verify_ndjson_chain, AuditSeverity, AuditSink, FormAudit, HashChainAuditSink, LifecycleGuard,
+};
+use cleanquery_config::{AuditFormat, RuntimeConfig};
+use cleanquery_core::{
+    install_crash_hook, CustomValidationRule, DataType, DedupPolicy, ErrorCode, OnCastFailure,
+    RoundingMode, RuleTemplate, TypeCastRule, ValidationRuleType,
+};
+use cleanquery_engine::{
+    build_default_cast_rules, load_template, run_pipeline, save_template, PipelineResult,
+};
+use cleanquery_formats::{load_dataset, LoadedDataset};
+use cleanquery_rules::{
+    apply_cast_to_cell, execute_transform, lossy_warning, run_custom_rules, run_pk_check,
+    PkCheckResult, RuleCheckResult,
+};
+use eframe::egui::{
+    self, Color32, FontId, Pos2, Rect, RichText, Rounding, Stroke, TextStyle, TextureHandle,
+    TextureOptions, Vec2,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+// CleanQuery-FileScrub Emerald Green Brand Palette
+const EMERALD_PRIMARY: Color32 = Color32::from_rgb(4, 120, 87); // #047857
+const EMERALD_DARK: Color32 = Color32::from_rgb(6, 95, 70); // #065f46
+const EMERALD_ACCENT: Color32 = Color32::from_rgb(16, 185, 129); // #10B981
+const EMERALD_SOFT: Color32 = Color32::from_rgb(236, 253, 245); // #ecfdf5
+const EMERALD_BORDER: Color32 = Color32::from_rgb(5, 150, 105); // #059669
+const EMERALD_LIGHT_BORDER: Color32 = Color32::from_rgb(167, 243, 208); // #a7f3d0
+const AMBER_TEXT: Color32 = Color32::from_rgb(180, 83, 9);
+const AMBER_BG: Color32 = Color32::from_rgb(255, 251, 235);
+const RED_TEXT: Color32 = Color32::from_rgb(185, 28, 28);
+const RED_DARK: Color32 = Color32::from_rgb(127, 29, 29);
+const SLATE_TEXT: Color32 = Color32::from_rgb(15, 23, 42);
+const SLATE_MUTED: Color32 = Color32::from_rgb(71, 85, 105);
+const SLATE_BORDER: Color32 = Color32::from_rgb(203, 213, 225);
+
+// Developer-managed branding assets compiled straight into the executable.
+// Replace files inside crates/cleanquery-desktop/assets/ in RustRover and rebuild.
+const EMBEDDED_MDI_BG: &[u8] = include_bytes!("../assets/mdi_bg.jpg");
+const EMBEDDED_BANNER: &[u8] = include_bytes!("../assets/banner.jpg");
+const EMBEDDED_LOGO_HORIZONTAL: &[u8] = include_bytes!("../assets/logo_horizontal.png");
+const EMBEDDED_LOGO_SQUARE: &[u8] = include_bytes!("../assets/logo_square.jpg");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormKind {
+    Ingest,
+    Health,
+    Summary,
+    PkChecks,
+    SchemaCast,
+    Export,
+    Report,
+    Audit,
+    Config,
+    AboutApp,
+    AboutUs,
+}
+
+impl FormKind {
+    fn title(&self) -> &'static str {
+        match self {
+            FormKind::Ingest => "Ingest & Queue",
+            FormKind::Health => "File Health Check",
+            FormKind::Summary => "File Summary & Column Profile",
+            FormKind::PkChecks => "Primary Key & Custom Checks",
+            FormKind::SchemaCast => "Schema & Type Casting",
+            FormKind::Export => "Export Cleaned File",
+            FormKind::Report => "Overall Run Report",
+            FormKind::Audit => "Audit Log Viewer",
+            FormKind::Config => "Engine Config",
+            FormKind::AboutApp => "About CleanQuery-FileScrub",
+            FormKind::AboutUs => "About Us",
+        }
+    }
+}
+
+struct BrandingAssets {
+    mdi_bg: Option<TextureHandle>,
+    banner: Option<TextureHandle>,
+    logo_horizontal: Option<TextureHandle>,
+    logo_square: Option<TextureHandle>,
+}
+
+impl BrandingAssets {
+    fn load(ctx: &egui::Context) -> Self {
+        Self {
+            mdi_bg: load_texture_from_bytes(ctx, "cq_mdi_bg", EMBEDDED_MDI_BG),
+            banner: load_texture_from_bytes(ctx, "cq_banner", EMBEDDED_BANNER),
+            logo_horizontal: load_texture_from_bytes(ctx, "cq_logo_horiz", EMBEDDED_LOGO_HORIZONTAL),
+            logo_square: load_texture_from_bytes(ctx, "cq_logo_sq", EMBEDDED_LOGO_SQUARE),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TemplateMode {
+    Unset,
+    Existing,
+    New,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealthFilter {
+    All,
+    Fail,
+    Warn,
+    Pass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SummaryTab {
+    Columns,
+    Preview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuditFilter {
+    All,
+    Action,
+    Info,
+    Warn,
+    Error,
+    Critical,
+}
+
+struct PendingMismatch {
+    path: PathBuf,
+    dataset: LoadedDataset,
+    template_index: usize,
+    missing_from_file: Vec<String>,
+    extra_in_file: Vec<String>,
+}
+
+pub struct CleanQueryApp {
+    config: RuntimeConfig,
+    config_draft: RuntimeConfig,
+    config_path: PathBuf,
+    config_notice: Option<String>,
+    audit_sink: Arc<HashChainAuditSink>,
+    _lifecycle: LifecycleGuard,
+    branding: BrandingAssets,
+
+    // Single maximized child form active inside the parent MDI window
+    active_form: Option<FormKind>,
+
+    // Templates
+    templates: Vec<(PathBuf, RuleTemplate)>,
+    template_mode: TemplateMode,
+    selected_template_idx: usize,
+    new_template_name: String,
+    new_template_desc: String,
+    active_template_idx: Option<usize>,
+
+    // Active File Session
+    active_path: Option<PathBuf>,
+    dataset: Option<LoadedDataset>,
+    ingest_status: String,
+    ingest_error: Option<String>,
+    ingest_progress: f32,
+    sample_gen_notice: Option<String>,
+    pending_mismatch: Option<PendingMismatch>,
+
+    // Rules & Casting State
+    pk_columns: Vec<String>,
+    dedup_policy: DedupPolicy,
+    custom_rules: Vec<CustomValidationRule>,
+    pk_result: Option<PkCheckResult>,
+    rule_results: Vec<RuleCheckResult>,
+    cast_rules: Vec<TypeCastRule>,
+    selected_cast_col_idx: usize,
+
+    // New Rule Form Inputs
+    new_rule_col_idx: usize,
+    new_rule_type: ValidationRuleType,
+    new_rule_label: String,
+    new_rule_param_a: String,
+    new_rule_param_b: String,
+
+    // Form Filters
+    health_filter: HealthFilter,
+    summary_tab: SummaryTab,
+    summary_search: String,
+    mask_pii_preview: bool,
+    audit_filter: AuditFilter,
+    audit_search: String,
+    audit_verify_msg: Option<String>,
+
+    // Export State
+    export_format: String,
+    export_out_dir: String,
+    export_result: Option<PipelineResult>,
+    export_notice: Option<String>,
+}
+
+impl CleanQueryApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let config_path = PathBuf::from("cleanquery-filescrub.toml");
+        let config = RuntimeConfig::load_or_default(&config_path).unwrap_or_default();
+        apply_cleanquery_theme(&cc.egui_ctx, config.ui_font_size, config.ui_button_scale);
+        let branding = BrandingAssets::load(&cc.egui_ctx);
+
+        let audit_sink = HashChainAuditSink::from_config(&config)
+            .expect("Failed to initialize CleanQuery-FileScrub audit sink");
+        let crash_sink = audit_sink.clone();
+        install_crash_hook(Arc::new(move |msg| {
+            FormAudit::new(crash_sink.clone(), "PanicHook").critical(ErrorCode::IngestReadFailed, msg);
+        }));
+        let lifecycle = LifecycleGuard::new(audit_sink.clone());
+
+        let templates = load_all_templates(Path::new("templates"));
+
+        Self {
+            config_draft: config.clone(),
+            config,
+            config_path,
+            config_notice: None,
+            audit_sink,
+            _lifecycle: lifecycle,
+            branding,
+            active_form: Some(FormKind::Ingest),
+            templates,
+            template_mode: TemplateMode::Unset,
+            selected_template_idx: 0,
+            new_template_name: String::new(),
+            new_template_desc: String::new(),
+            active_template_idx: None,
+            active_path: None,
+            dataset: None,
+            ingest_status: "Select a Rule Template option in Step 1 before opening a file.".to_string(),
+            ingest_error: None,
+            ingest_progress: 0.0,
+            sample_gen_notice: None,
+            pending_mismatch: None,
+            pk_columns: Vec::new(),
+            dedup_policy: DedupPolicy::None,
+            custom_rules: Vec::new(),
+            pk_result: None,
+            rule_results: Vec::new(),
+            cast_rules: Vec::new(),
+            selected_cast_col_idx: 0,
+            new_rule_col_idx: 0,
+            new_rule_type: ValidationRuleType::NotNull,
+            new_rule_label: String::new(),
+            new_rule_param_a: String::new(),
+            new_rule_param_b: String::new(),
+            health_filter: HealthFilter::All,
+            summary_tab: SummaryTab::Columns,
+            summary_search: String::new(),
+            mask_pii_preview: true,
+            audit_filter: AuditFilter::All,
+            audit_search: String::new(),
+            audit_verify_msg: None,
+            export_format: "csv".to_string(),
+            export_out_dir: "./output".to_string(),
+            export_result: None,
+            export_notice: None,
+        }
+    }
+
+    fn is_template_ready(&self) -> bool {
+        match self.template_mode {
+            TemplateMode::Unset => false,
+            TemplateMode::None => true,
+            TemplateMode::Existing => self.selected_template_idx < self.templates.len(),
+            TemplateMode::New => !self.new_template_name.trim().is_empty(),
+        }
+    }
+
+    fn active_template_label(&self) -> Option<String> {
+        self.active_template_idx
+            .and_then(|idx| self.templates.get(idx))
+            .map(|(_, t)| format!("{} v{}", t.name, t.version))
+    }
+
+    fn open_form(&mut self, kind: FormKind) {
+        if self.active_form != Some(kind) {
+            self.active_form = Some(kind);
+            FormAudit::new(self.audit_sink.clone(), "MdiShell")
+                .action(format!("Opened maximized form '{}'.", kind.title()));
+        }
+    }
+
+    fn pick_and_load_file(&mut self) {
+        if !self.is_template_ready() {
+            self.ingest_status = "Please choose a Rule Template option in Step 1 first.".to_string();
+            FormAudit::new(self.audit_sink.clone(), "IngestEngine")
+                .warn(ErrorCode::TemplateInvalid, "Blocked file open: select a Rule Template option first.");
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Supported Data Files",
+                &[
+                    "csv", "tsv", "psv", "json", "jsonl", "ndjson", "xml",
+                    "parquet", "pq", "xlsx", "xlsm", "xlsb", "xls", "ods",
+                    "avro", "orc", "arrow", "feather", "ipc", "iceberg",
+                    "sqlite", "db",
+                    "gz", "zst", "bz2", "zip", "txt", "dat", "fwf",
+                ],
+            )
+            .pick_file()
+        {
+            self.load_file_from_path(path);
+        }
+    }
+
+    fn load_sample_file(&mut self) {
+        if !self.is_template_ready() {
+            self.ingest_status = "Please choose a Rule Template option in Step 1 first.".to_string();
+            return;
+        }
+        let sample = PathBuf::from("sample_data/orders_sample.csv");
+        if sample.exists() {
+            self.load_file_from_path(sample);
+        } else {
+            self.ingest_status = "sample_data/orders_sample.csv not found in working directory.".to_string();
+        }
+    }
+
+    fn generate_sample_suite(&mut self) {
+        let out_dir = PathBuf::from("sample_data");
+        match cleanquery_formats::writers::generate_all_sample_files(&out_dir, 2000) {
+            Ok(files) => {
+                let msg = format!(
+                    "Generated {} sample files (2,000 rows each, good & bad, 5-level nested) in {}",
+                    files.len(),
+                    out_dir.display()
+                );
+                FormAudit::new(self.audit_sink.clone(), "IngestEngine").action(msg.clone());
+                self.sample_gen_notice = Some(msg);
+            }
+            Err(e) => {
+                self.sample_gen_notice = Some(format!("Sample generation failed: {e}"));
+            }
+        }
+    }
+
+    fn load_file_from_path(&mut self, path: PathBuf) {
+        self.ingest_progress = 0.25;
+        let log = FormAudit::new(self.audit_sink.clone(), "IngestEngine");
+        match load_dataset(&path) {
+            Ok(ds) => {
+                self.ingest_progress = 0.75;
+                let default_casts = build_default_cast_rules(&ds);
+
+                if self.template_mode == TemplateMode::Existing && !ds.headers.is_empty() {
+                    if let Some((_, tpl)) = self.templates.get(self.selected_template_idx) {
+                        if !tpl.cast_rules.is_empty() {
+                            let mismatch = cleanquery_rules::check_template_compatibility(tpl, &ds.headers);
+                            if mismatch.has_mismatch() {
+                                log.warn(
+                                    ErrorCode::TemplateColumnMismatch,
+                                    format!(
+                                        "Column mismatch between template '{}' v{} and '{}'. Awaiting user decision.",
+                                        tpl.name, tpl.version, ds.file_name
+                                    ),
+                                );
+                                self.pending_mismatch = Some(PendingMismatch {
+                                    path,
+                                    dataset: ds,
+                                    template_index: self.selected_template_idx,
+                                    missing_from_file: mismatch.missing_from_file,
+                                    extra_in_file: mismatch.extra_in_file,
+                                });
+                                return;
+                            }
+                        }
+                        let merged_casts: Vec<TypeCastRule> = default_casts
+                            .into_iter()
+                            .map(|cur| match tpl.cast_rules.iter().find(|r| r.column == cur.column) {
+                                Some(m) => {
+                                    let mut cloned = m.clone();
+                                    cloned.source_type = cur.source_type;
+                                    cloned
+                                }
+                                None => cur,
+                            })
+                            .collect();
+                        self.pk_columns = tpl.pk_columns.iter().filter(|c| ds.headers.contains(*c)).cloned().collect();
+                        self.dedup_policy = tpl.dedup_policy;
+                        self.custom_rules = tpl.custom_rules.clone();
+                        self.cast_rules = merged_casts;
+                        self.active_template_idx = Some(self.selected_template_idx);
+                    }
+                } else if self.template_mode == TemplateMode::New && !ds.headers.is_empty() {
+                    let name = self.new_template_name.trim().to_string();
+                    let now = Utc::now().to_rfc3339();
+                    let pk = ds.headers.iter().take(1).cloned().collect::<Vec<_>>();
+                    let tpl = RuleTemplate {
+                        id: format!("tpl-{}", Utc::now().timestamp_millis()),
+                        name: name.clone(),
+                        version: 1,
+                        description: self.new_template_desc.trim().to_string(),
+                        created_at: now.clone(),
+                        updated_at: now,
+                        pk_columns: pk.clone(),
+                        dedup_policy: DedupPolicy::None,
+                        custom_rules: Vec::new(),
+                        cast_rules: default_casts.clone(),
+                    };
+                    let slug = slugify(&name);
+                    let tpl_path = PathBuf::from("templates").join(format!("{slug}.json"));
+                    let _ = save_template(&tpl_path, &tpl);
+                    self.templates.insert(0, (tpl_path, tpl));
+                    self.selected_template_idx = 0;
+                    self.active_template_idx = Some(0);
+                    self.template_mode = TemplateMode::Existing;
+                    self.new_template_name.clear();
+                    self.new_template_desc.clear();
+                    self.pk_columns = pk;
+                    self.dedup_policy = DedupPolicy::None;
+                    self.custom_rules = Vec::new();
+                    self.cast_rules = default_casts;
+                    log.action(format!("Created & saved new rule template '{name}' v1."));
+                } else {
+                    self.pk_columns = ds.headers.iter().take(1).cloned().collect();
+                    self.dedup_policy = DedupPolicy::None;
+                    self.custom_rules = Vec::new();
+                    self.cast_rules = default_casts;
+                    self.active_template_idx = None;
+                }
+
+                self.ingest_progress = 1.0;
+                self.ingest_status = format!(
+                    "Loaded '{}' — {} rows x {} cols ({})",
+                    ds.file_name, ds.total_rows, ds.headers.len(), ds.format.label
+                );
+                log.info(self.ingest_status.clone());
+                self.pk_result = if !self.pk_columns.is_empty() && !ds.rows.is_empty() {
+                    Some(run_pk_check(&ds, &self.pk_columns))
+                } else {
+                    None
+                };
+                self.rule_results = if !self.custom_rules.is_empty() {
+                    run_custom_rules(&ds, &self.custom_rules)
+                } else {
+                    Vec::new()
+                };
+                self.ingest_error = None;
+                self.active_path = Some(path);
+                self.dataset = Some(ds);
+                self.selected_cast_col_idx = 0;
+                self.new_rule_col_idx = 0;
+                self.export_result = None;
+                self.export_notice = None;
+            }
+            Err(e) => {
+                let err_msg = format!("File integrity check failed — file not ingested: {e}");
+                self.ingest_progress = 0.0;
+                self.ingest_error = Some(err_msg.clone());
+                self.ingest_status = err_msg.clone();
+                self.dataset = None;
+                self.active_path = None;
+                self.pk_result = None;
+                self.rule_results.clear();
+                self.export_result = None;
+                self.export_notice = None;
+                log.error(ErrorCode::IngestReadFailed, err_msg);
+            }
+        }
+    }
+
+    fn confirm_overwrite_template(&mut self) {
+        let Some(mm) = self.pending_mismatch.take() else { return };
+        let default_casts = build_default_cast_rules(&mm.dataset);
+        let mut next_pk = Vec::new();
+        let mut next_dedup = DedupPolicy::None;
+        let mut next_rules = Vec::new();
+
+        if let Some((tpl_path, tpl)) = self.templates.get_mut(mm.template_index) {
+            let file_cols: Vec<&str> = mm.dataset.headers.iter().map(|s| s.as_str()).collect();
+            tpl.version += 1;
+            tpl.updated_at = Utc::now().to_rfc3339();
+            tpl.pk_columns.retain(|c| file_cols.contains(&c.as_str()));
+            if tpl.pk_columns.is_empty() {
+                tpl.pk_columns = mm.dataset.headers.iter().take(1).cloned().collect();
+            }
+            tpl.custom_rules.retain(|r| file_cols.contains(&r.column.as_str()));
+            tpl.cast_rules = default_casts
+                .iter()
+                .map(|cur| match tpl.cast_rules.iter().find(|r| r.column == cur.column) {
+                    Some(m) => {
+                        let mut merged = m.clone();
+                        merged.source_type = cur.source_type;
+                        merged
+                    }
+                    None => cur.clone(),
+                })
+                .collect();
+            let _ = save_template(tpl_path, tpl);
+            next_pk = tpl.pk_columns.clone();
+            next_dedup = tpl.dedup_policy;
+            next_rules = tpl.custom_rules.clone();
+            self.cast_rules = tpl.cast_rules.clone();
+            FormAudit::new(self.audit_sink.clone(), "RuleTemplates").action(format!(
+                "Overwrote template '{}' to v{} using schema from '{}'.",
+                tpl.name, tpl.version, mm.dataset.file_name
+            ));
+        }
+
+        self.pk_columns = next_pk;
+        self.dedup_policy = next_dedup;
+        self.custom_rules = next_rules;
+        self.active_template_idx = Some(mm.template_index);
+        self.pk_result = Some(run_pk_check(&mm.dataset, &self.pk_columns));
+        self.rule_results = run_custom_rules(&mm.dataset, &self.custom_rules);
+        self.ingest_status = format!(
+            "Template overwritten & loaded '{}' ({} rows x {} cols).",
+            mm.dataset.file_name, mm.dataset.total_rows, mm.dataset.headers.len()
+        );
+        self.active_path = Some(mm.path);
+        self.dataset = Some(mm.dataset);
+    }
+
+    fn sync_active_template(&mut self) {
+        if let Some(idx) = self.active_template_idx {
+            if let Some((path, tpl)) = self.templates.get_mut(idx) {
+                tpl.updated_at = Utc::now().to_rfc3339();
+                tpl.pk_columns = self.pk_columns.clone();
+                tpl.dedup_policy = self.dedup_policy;
+                tpl.custom_rules = self.custom_rules.clone();
+                tpl.cast_rules = self.cast_rules.clone();
+                let _ = save_template(path, tpl);
+            }
+        }
+    }
+
+    fn run_export_pipeline(&mut self) {
+        let Some(src_path) = self.active_path.clone() else {
+            self.export_notice = Some("Load a file first via File -> Ingest & Queue.".to_string());
+            return;
+        };
+        let temp_tpl = RuleTemplate {
+            id: "active-session".to_string(),
+            name: self.active_template_label().unwrap_or_else(|| "Session Rules".to_string()),
+            version: 1,
+            description: String::new(),
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+            pk_columns: self.pk_columns.clone(),
+            dedup_policy: self.dedup_policy,
+            custom_rules: self.custom_rules.clone(),
+            cast_rules: self.cast_rules.clone(),
+        };
+        let out_dir = PathBuf::from(&self.export_out_dir);
+        match run_pipeline(
+            &src_path,
+            &self.config,
+            self.audit_sink.clone(),
+            Some(&temp_tpl),
+            &out_dir,
+            &self.export_format,
+            false,
+        ) {
+            Ok(res) => {
+                self.export_notice = Some(format!(
+                    "Exported & SHA-256 verified '{}' ({} clean rows, {} rejected, {} deduped).",
+                    res.artifacts.cleaned_file.display(),
+                    res.cast_summary.clean_rows,
+                    res.cast_summary.rejected_rows,
+                    res.cast_summary.deduped_rows
+                ));
+                self.export_result = Some(res);
+            }
+            Err(e) => {
+                self.export_notice = Some(format!("Export blocked: {e}"));
+            }
+        }
+    }
+
+    fn draw_active_file_strip(&self, ui: &mut egui::Ui) {
+        let fs = self.config.ui_font_size;
+        egui::Frame::none()
+            .fill(EMERALD_SOFT)
+            .stroke(Stroke::new(1.0, EMERALD_LIGHT_BORDER))
+            .inner_margin(egui::Margin::symmetric(12.0, 7.0))
+            .rounding(Rounding::same(5.0))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Active file:").strong().color(EMERALD_DARK).size(fs));
+                    if let Some(ds) = &self.dataset {
+                        ui.monospace(RichText::new(&ds.file_name).color(SLATE_TEXT).size(fs));
+                        ui.label(
+                            RichText::new(format!(
+                                "| {} | {} rows | {} cols",
+                                ds.format.label,
+                                ds.total_rows,
+                                ds.headers.len()
+                            ))
+                            .color(SLATE_MUTED)
+                            .size((fs - 1.0).max(12.0)),
+                        );
+                    } else {
+                        ui.label(RichText::new("No file loaded").italics().color(SLATE_MUTED).size(fs));
+                    }
+                });
+            });
+        ui.add_space(10.0);
+    }
+
+    fn draw_menu_bar(&mut self, ctx: &egui::Context) {
+        let audit_count = self.audit_sink.events().len();
+        let menu_font = (self.config.ui_font_size - 0.5).max(14.0);
+        egui::TopBottomPanel::top("menu_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(EMERALD_PRIMARY)
+                    .stroke(Stroke::new(1.0, EMERALD_DARK))
+                    .inner_margin(egui::Margin::symmetric(14.0, 8.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    // Developer-managed Brand Logo Chip
+                    egui::Frame::none()
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(1.0, EMERALD_ACCENT))
+                        .rounding(Rounding::same(4.0))
+                        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                        .show(ui, |ui| {
+                            if let Some(tex) = &self.branding.logo_horizontal {
+                                let aspect = tex.size_vec2().x / tex.size_vec2().y.max(1.0);
+                                let h = 24.0;
+                                ui.image((tex.id(), Vec2::new(h * aspect, h)));
+                            } else {
+                                ui.label(RichText::new("CleanQuery").strong().color(EMERALD_PRIMARY).size(menu_font));
+                            }
+                        });
+                    ui.label(
+                        RichText::new("FileScrub")
+                            .strong()
+                            .color(EMERALD_LIGHT_BORDER)
+                            .size(menu_font),
+                    );
+                    ui.add_space(14.0);
+
+                    ui.scope(|ui| {
+                        let v = ui.visuals_mut();
+                        v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                        v.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                        v.widgets.inactive.bg_stroke = Stroke::NONE;
+                        v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+                        v.widgets.hovered.weak_bg_fill = EMERALD_DARK;
+                        v.widgets.hovered.bg_fill = EMERALD_DARK;
+                        v.widgets.hovered.bg_stroke = Stroke::new(1.0, EMERALD_ACCENT);
+                        v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+                        v.widgets.open.weak_bg_fill = EMERALD_DARK;
+                        v.widgets.open.bg_fill = EMERALD_DARK;
+                        v.widgets.open.bg_stroke = Stroke::new(1.0, EMERALD_ACCENT);
+                        v.widgets.open.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+
+                        egui::menu::bar(ui, |ui| {
+                            let m = |txt: &str| RichText::new(txt).color(Color32::WHITE).size(menu_font).strong();
+
+                            ui.menu_button(m("File"), |ui| {
+                                apply_popup_menu_visuals(ui);
+                                if ui.button("Ingest & Queue").clicked() {
+                                    self.open_form(FormKind::Ingest);
+                                    ui.close_menu();
+                                }
+                                if ui.button("File Health Check").clicked() {
+                                    self.open_form(FormKind::Health);
+                                    ui.close_menu();
+                                }
+                                if ui.button("File Summary & Column Profile").clicked() {
+                                    self.open_form(FormKind::Summary);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Exit").clicked() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            });
+
+                            ui.menu_button(m("Validation"), |ui| {
+                                apply_popup_menu_visuals(ui);
+                                if ui.button("Primary Key & Custom Checks").clicked() {
+                                    self.open_form(FormKind::PkChecks);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Schema & Type Casting").clicked() {
+                                    self.open_form(FormKind::SchemaCast);
+                                    ui.close_menu();
+                                }
+                            });
+
+                            ui.menu_button(m("Output"), |ui| {
+                                apply_popup_menu_visuals(ui);
+                                if ui.button("Export Cleaned File").clicked() {
+                                    self.open_form(FormKind::Export);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Overall Run Report").clicked() {
+                                    self.open_form(FormKind::Report);
+                                    ui.close_menu();
+                                }
+                            });
+
+                            ui.menu_button(m("Governance"), |ui| {
+                                apply_popup_menu_visuals(ui);
+                                if ui.button(format!("Audit Log Viewer ({audit_count})")).clicked() {
+                                    self.open_form(FormKind::Audit);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Engine Config").clicked() {
+                                    self.open_form(FormKind::Config);
+                                    ui.close_menu();
+                                }
+                            });
+
+                            ui.menu_button(m("About"), |ui| {
+                                apply_popup_menu_visuals(ui);
+                                if ui.button("About CleanQuery-FileScrub").clicked() {
+                                    self.open_form(FormKind::AboutApp);
+                                    ui.close_menu();
+                                }
+                                if ui.button("About Us").clicked() {
+                                    self.open_form(FormKind::AboutUs);
+                                    ui.close_menu();
+                                }
+                            });
+                        });
+                    });
+                });
+            });
+    }
+
+    fn draw_status_bar(&self, ctx: &egui::Context) {
+        let audit_count = self.audit_sink.events().len();
+        let fs = (self.config.ui_font_size - 2.0).max(12.5);
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, EMERALD_LIGHT_BORDER))
+                    .inner_margin(egui::Margin::symmetric(14.0, 6.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("CleanQuery-FileScrub").strong().color(EMERALD_PRIMARY).size(fs));
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!(
+                            "Active File: {}",
+                            self.dataset
+                                .as_ref()
+                                .map(|d| d.file_name.as_str())
+                                .unwrap_or("None")
+                        ))
+                        .size(fs)
+                        .color(SLATE_TEXT),
+                    );
+                    ui.separator();
+                    ui.label(RichText::new(format!("RAM Cap: {} MB", self.config.max_ram_mb)).size(fs).color(SLATE_MUTED));
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!(
+                            "Template: {}",
+                            self.active_template_label().unwrap_or_else(|| "None".to_string())
+                        ))
+                        .size(fs)
+                        .color(SLATE_MUTED),
+                    );
+                    ui.separator();
+                    ui.label(RichText::new(format!("Audit Events: {audit_count}")).size(fs).color(SLATE_MUTED));
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Font: {:.0}pt | Buttons: {:.2}x", self.config.ui_font_size, self.config.ui_button_scale))
+                            .size(fs)
+                            .color(EMERALD_DARK),
+                    );
+                });
+            });
+    }
+
+    fn draw_mdi_background(&self, ui: &egui::Ui, mdi_rect: Rect) {
+        let painter = ui.painter_at(mdi_rect);
+        painter.rect_filled(mdi_rect, Rounding::ZERO, Color32::from_rgb(7, 36, 30));
+
+        if let Some(tex) = &self.branding.mdi_bg {
+            let uv = uv_cover(tex.size_vec2(), mdi_rect.size());
+            painter.image(tex.id(), mdi_rect, uv, Color32::WHITE);
+            painter.rect_filled(
+                mdi_rect,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(4, 34, 26, 70),
+            );
+        }
+    }
+
+    fn draw_mismatch_modal(&mut self, ctx: &egui::Context, mdi_rect: Rect) {
+        if self.pending_mismatch.is_none() {
+            return;
+        }
+        let scale = self.config.ui_button_scale;
+        let (file_name, tpl_name, tpl_ver, missing, extra) = {
+            let mm = self.pending_mismatch.as_ref().unwrap();
+            let (tn, tv) = self
+                .templates
+                .get(mm.template_index)
+                .map(|(_, t)| (t.name.clone(), t.version))
+                .unwrap_or_else(|| ("Template".to_string(), 1));
+            (
+                mm.dataset.file_name.clone(),
+                tn,
+                tv,
+                mm.missing_from_file.clone(),
+                mm.extra_in_file.clone(),
+            )
+        };
+
+        let mut action: Option<bool> = None;
+        egui::Window::new("Template Column Mismatch Detected")
+            .collapsible(false)
+            .resizable(false)
+            .constrain_to(mdi_rect)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(620.0, 320.0))
+            .show(ctx, |ui| {
+                ui.colored_label(
+                    AMBER_TEXT,
+                    format!("Columns in '{file_name}' do not match template '{tpl_name}' v{tpl_ver}."),
+                );
+                ui.add_space(10.0);
+                if !missing.is_empty() {
+                    ui.label(RichText::new(format!("Missing from file ({}):", missing.len())).strong().color(RED_TEXT));
+                    ui.monospace(missing.join(", "));
+                    ui.add_space(8.0);
+                }
+                if !extra.is_empty() {
+                    ui.label(RichText::new(format!("New columns in file ({}):", extra.len())).strong().color(EMERALD_DARK));
+                    ui.monospace(extra.join(", "));
+                    ui.add_space(8.0);
+                }
+                ui.label("Choose Continue & Overwrite Template to update the template schema, or Abort & Close App to exit CleanQuery-FileScrub.");
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui.add(danger_button("Abort & Close App", scale)).clicked() {
+                        action = Some(false);
+                    }
+                    if ui.add(primary_button("Continue & Overwrite Template", scale)).clicked() {
+                        action = Some(true);
+                    }
+                });
+            });
+
+        match action {
+            Some(true) => self.confirm_overwrite_template(),
+            Some(false) => {
+                FormAudit::new(self.audit_sink.clone(), "AppLifecycle").warn(
+                    ErrorCode::TemplateAbortShutdown,
+                    "APP_SHUTDOWN: User aborted due to template column mismatch. Closing CleanQuery-FileScrub.",
+                );
+                self.pending_mismatch = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            None => {}
+        }
+    }
+
+    fn render_ingest_body(&mut self, ui: &mut egui::Ui) {
+        let scale = self.config.ui_button_scale;
+        let fs = self.config.ui_font_size;
+        self.draw_active_file_strip(ui);
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.label(RichText::new("1. Rule Template for This File *").strong().color(EMERALD_DARK).size(fs + 2.0));
+            ui.label(
+                RichText::new("Required before selecting a file. Choose Use Existing, Create New, or No Template.")
+                    .color(SLATE_MUTED),
+            );
+            ui.add_space(10.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(
+                    &mut self.template_mode,
+                    TemplateMode::Existing,
+                    format!("Use Existing ({})", self.templates.len()),
+                );
+                ui.selectable_value(&mut self.template_mode, TemplateMode::New, "Create New Template");
+                ui.selectable_value(&mut self.template_mode, TemplateMode::None, "No Template");
+            });
+            ui.add_space(10.0);
+
+            match self.template_mode {
+                TemplateMode::Existing => {
+                    if self.templates.is_empty() {
+                        ui.colored_label(AMBER_TEXT, "No saved templates found in ./templates/. Create a new template or choose No Template.");
+                    } else {
+                        let cur_label = self
+                            .templates
+                            .get(self.selected_template_idx)
+                            .map(|(_, t)| format!("{} v{} ({} cols)", t.name, t.version, t.cast_rules.len()))
+                            .unwrap_or_default();
+                        egui::ComboBox::from_id_salt("ingest_tpl_combo")
+                            .selected_text(cur_label)
+                            .width(460.0)
+                            .show_ui(ui, |ui| {
+                                for (i, (_, t)) in self.templates.iter().enumerate() {
+                                    ui.selectable_value(
+                                        &mut self.selected_template_idx,
+                                        i,
+                                        format!("{} v{} ({} cols)", t.name, t.version, t.cast_rules.len()),
+                                    );
+                                }
+                            });
+                    }
+                }
+                TemplateMode::New => {
+                    ui.horizontal(|ui| {
+                        ui.label("Template Name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_template_name)
+                                .desired_width(360.0)
+                                .hint_text("e.g. Monthly Orders"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Description:    ");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_template_desc)
+                                .desired_width(360.0)
+                                .hint_text("Optional description"),
+                        );
+                    });
+                }
+                TemplateMode::None => {
+                    ui.label(RichText::new("Runs ad-hoc using auto-inferred column types only.").color(SLATE_MUTED));
+                }
+                TemplateMode::Unset => {
+                    ui.colored_label(EMERALD_PRIMARY, "Select one of the three template options above to unlock Step 2.");
+                }
+            }
+
+            ui.add_space(18.0);
+            ui.separator();
+            ui.add_space(14.0);
+
+            ui.label(RichText::new("2. Select Input Data File").strong().color(EMERALD_DARK).size(fs + 2.0));
+            ui.add_space(8.0);
+            let ready = self.is_template_ready();
+            ui.add_enabled_ui(ready, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(primary_button("Choose File...", scale)).clicked() {
+                        self.pick_and_load_file();
+                    }
+                    if ui.add(secondary_button("Load Sample Dataset", scale)).clicked() {
+                        self.load_sample_file();
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            if ui.add(secondary_button("Generate All Sample Files (2,000 rows, Good & Bad)", scale)).clicked() {
+                self.generate_sample_suite();
+            }
+            if let Some(note) = &self.sample_gen_notice {
+                ui.add_space(6.0);
+                ui.colored_label(EMERALD_DARK, note);
+            }
+
+            ui.add_space(16.0);
+            ui.label(RichText::new("Ingestion Progress").strong().color(EMERALD_DARK));
+            ui.add_space(4.0);
+            let bar_label = if self.ingest_progress >= 1.0 {
+                if let Some(ds) = &self.dataset {
+                    format!("100% — {} rows x {} cols ({} bytes)", ds.total_rows, ds.headers.len(), ds.file_size_bytes)
+                } else {
+                    "100% — Complete".to_string()
+                }
+            } else if self.ingest_progress > 0.0 {
+                format!("{:.0}% — Streaming & profiling...", self.ingest_progress * 100.0)
+            } else {
+                "0% — Ready (select a file to begin ingestion)".to_string()
+            };
+            ui.add(
+                egui::ProgressBar::new(self.ingest_progress)
+                    .fill(EMERALD_PRIMARY)
+                    .desired_width(ui.available_width().max(260.0))
+                    .desired_height(22.0)
+                    .text(bar_label),
+            );
+
+            ui.add_space(12.0);
+            if let Some(err) = &self.ingest_error {
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(254, 242, 242))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(248, 113, 113)))
+                    .inner_margin(egui::Margin::same(10.0))
+                    .rounding(Rounding::same(5.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("FILE INTEGRITY ERROR — REJECTED (NOT INGESTED)").strong().color(RED_TEXT));
+                        ui.add_space(4.0);
+                        ui.monospace(RichText::new(err).color(RED_TEXT));
+                    });
+            } else {
+                ui.label(RichText::new(&self.ingest_status).color(SLATE_TEXT));
+            }
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("Use the top MDI menus (File, Validation, Output, Governance) to switch to other forms.")
+                    .italics()
+                    .color(SLATE_MUTED),
+            );
+        });
+    }
+
+    fn render_health_body(&mut self, ui: &mut egui::Ui) {
+        self.draw_active_file_strip(ui);
+        let Some(ds) = &self.dataset else {
+            ui.label("No active file loaded. Open File -> Ingest & Queue from the top menu.");
+            return;
+        };
+
+        let pass = ds.health_checks.iter().filter(|h| h.status == "pass").count();
+        let warn = ds.health_checks.iter().filter(|h| h.status == "warn").count();
+        let fail = ds.health_checks.iter().filter(|h| h.status == "fail").count();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(EMERALD_DARK, RichText::new(format!("{pass} Passed")).strong());
+            ui.colored_label(AMBER_TEXT, RichText::new(format!("{warn} Warnings")).strong());
+            ui.colored_label(RED_TEXT, RichText::new(format!("{fail} Failed")).strong());
+            ui.separator();
+            ui.selectable_value(&mut self.health_filter, HealthFilter::All, "All");
+            ui.selectable_value(&mut self.health_filter, HealthFilter::Fail, "Fail");
+            ui.selectable_value(&mut self.health_filter, HealthFilter::Warn, "Warn");
+            ui.selectable_value(&mut self.health_filter, HealthFilter::Pass, "Pass");
+        });
+        ui.separator();
+
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            egui::Grid::new("health_grid").striped(true).spacing([22.0, 10.0]).show(ui, |ui| {
+                ui.label(RichText::new("Result").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Check").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Category").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Finding").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Remediation").strong().color(EMERALD_DARK));
+                ui.end_row();
+
+                for h in &ds.health_checks {
+                    let show = match self.health_filter {
+                        HealthFilter::All => true,
+                        HealthFilter::Pass => h.status == "pass",
+                        HealthFilter::Warn => h.status == "warn",
+                        HealthFilter::Fail => h.status == "fail",
+                    };
+                    if !show { continue; }
+                    let color = match h.status.as_str() {
+                        "pass" => EMERALD_DARK,
+                        "warn" => AMBER_TEXT,
+                        _ => RED_TEXT,
+                    };
+                    ui.colored_label(color, RichText::new(h.status.to_uppercase()).strong());
+                    ui.label(RichText::new(&h.name).strong());
+                    ui.label(&h.category);
+                    ui.label(&h.detail);
+                    ui.label(&h.remediation);
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn render_summary_body(&mut self, ui: &mut egui::Ui) {
+        self.draw_active_file_strip(ui);
+        let Some(ds) = &self.dataset else {
+            ui.label("No active file loaded. Open File -> Ingest & Queue from the top menu.");
+            return;
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.summary_tab, SummaryTab::Columns, format!("Column Profile ({})", ds.profiles.len()));
+            ui.selectable_value(&mut self.summary_tab, SummaryTab::Preview, "Raw Preview (25 rows)");
+            ui.separator();
+            if self.summary_tab == SummaryTab::Columns {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.summary_search)
+                        .desired_width(260.0)
+                        .hint_text("Filter columns..."),
+                );
+            } else {
+                ui.checkbox(&mut self.mask_pii_preview, "Mask PII");
+            }
+        });
+        ui.separator();
+
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| match self.summary_tab {
+            SummaryTab::Columns => {
+                let q = self.summary_search.to_lowercase();
+                egui::Grid::new("summary_cols").striped(true).spacing([18.0, 9.0]).show(ui, |ui| {
+                    ui.label(RichText::new("#").strong().color(EMERALD_DARK));
+                    ui.label(RichText::new("Column").strong().color(EMERALD_DARK));
+                    ui.label(RichText::new("Type").strong().color(EMERALD_DARK));
+                    ui.label(RichText::new("Nulls").strong().color(EMERALD_DARK));
+                    ui.label(RichText::new("Distinct").strong().color(EMERALD_DARK));
+                    ui.label(RichText::new("PII").strong().color(EMERALD_DARK));
+                    ui.label(RichText::new("Samples").strong().color(EMERALD_DARK));
+                    ui.end_row();
+
+                    for p in &ds.profiles {
+                        if !q.is_empty() && !p.name.to_lowercase().contains(&q) { continue; }
+                        ui.monospace((p.index + 1).to_string());
+                        ui.monospace(&p.name);
+                        ui.monospace(format!("{:?}", p.inferred_type));
+                        ui.monospace(p.null_count.to_string());
+                        ui.monospace(p.distinct_count.to_string());
+                        if let Some(pii) = &p.pii_suspect {
+                            ui.colored_label(AMBER_TEXT, pii);
+                        } else {
+                            ui.label("-");
+                        }
+                        ui.monospace(p.sample_values.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
+                        ui.end_row();
+                    }
+                });
+            }
+            SummaryTab::Preview => {
+                egui::Grid::new("summary_prev").striped(true).spacing([16.0, 7.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Row").strong().color(EMERALD_DARK));
+                    for h in &ds.headers {
+                        ui.monospace(RichText::new(h).strong().color(EMERALD_DARK));
+                    }
+                    ui.end_row();
+
+                    for (ri, row) in ds.rows.iter().take(25).enumerate() {
+                        ui.monospace((ri + 2).to_string());
+                        for (ci, cell) in row.iter().enumerate() {
+                            let is_pii = ds.profiles.get(ci).and_then(|p| p.pii_suspect.as_ref()).is_some();
+                            let shown = if self.mask_pii_preview && is_pii {
+                                cleanquery_audit::mask_pii(cell)
+                            } else {
+                                cell.clone()
+                            };
+                            ui.monospace(shown);
+                        }
+                        ui.end_row();
+                    }
+                });
+            }
+        });
+    }
+
+    fn render_pk_checks_body(&mut self, ui: &mut egui::Ui) {
+        let scale = self.config.ui_button_scale;
+        let fs = self.config.ui_font_size;
+        self.draw_active_file_strip(ui);
+        if self.dataset.is_none() {
+            ui.label("No active file loaded. Open File -> Ingest & Queue from the top menu.");
+            return;
+        }
+        let headers = self.dataset.as_ref().unwrap().headers.clone();
+        let mut dirty = false;
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.label(RichText::new("01. Composite Primary Key & Deduplication Policy").strong().color(EMERALD_DARK).size(fs + 2.0));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for col in &headers {
+                    let active = self.pk_columns.contains(col);
+                    let btn = if active { primary_button(col, scale) } else { secondary_button(col, scale) };
+                    if ui.add(btn).clicked() {
+                        if active {
+                            self.pk_columns.retain(|c| c != col);
+                        } else {
+                            self.pk_columns.push(col.clone());
+                        }
+                        dirty = true;
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Dedup Policy:");
+                egui::ComboBox::from_id_salt("dedup_combo")
+                    .selected_text(format!("{:?}", self.dedup_policy))
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for p in [
+                            DedupPolicy::None,
+                            DedupPolicy::KeepFirst,
+                            DedupPolicy::KeepLast,
+                            DedupPolicy::QuarantineAllDups,
+                        ] {
+                            if ui.selectable_value(&mut self.dedup_policy, p, format!("{p:?}")).changed() {
+                                dirty = true;
+                            }
+                        }
+                    });
+                if ui.add(primary_button("Run Key Check", scale)).clicked() {
+                    if let Some(ds) = &self.dataset {
+                        self.pk_result = Some(run_pk_check(ds, &self.pk_columns));
+                    }
+                }
+            });
+
+            if let Some(res) = &self.pk_result {
+                ui.add_space(8.0);
+                ui.monospace(format!(
+                    "Unique: {} | Dup Groups: {} | Extra Dup Rows: {} | Null Keys: {}",
+                    res.unique_keys, res.duplicate_key_groups, res.duplicate_row_count, res.null_key_rows
+                ));
+            }
+
+            ui.add_space(16.0);
+            ui.separator();
+            ui.add_space(12.0);
+            ui.label(RichText::new("02. Validation Rules").strong().color(EMERALD_DARK).size(fs + 2.0));
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                let col_name = headers.get(self.new_rule_col_idx).cloned().unwrap_or_default();
+                egui::ComboBox::from_id_salt("rule_col_combo")
+                    .selected_text(&col_name)
+                    .width(190.0)
+                    .show_ui(ui, |ui| {
+                        for (i, h) in headers.iter().enumerate() {
+                            ui.selectable_value(&mut self.new_rule_col_idx, i, h);
+                        }
+                    });
+                egui::ComboBox::from_id_salt("rule_type_combo")
+                    .selected_text(format!("{:?}", self.new_rule_type))
+                    .width(160.0)
+                    .show_ui(ui, |ui| {
+                        for t in [
+                            ValidationRuleType::NotNull,
+                            ValidationRuleType::Regex,
+                            ValidationRuleType::MinMax,
+                            ValidationRuleType::Enum,
+                            ValidationRuleType::Length,
+                            ValidationRuleType::Conditional,
+                            ValidationRuleType::Compare,
+                        ] {
+                            ui.selectable_value(&mut self.new_rule_type, t, format!("{t:?}"));
+                        }
+                    });
+                ui.add(egui::TextEdit::singleline(&mut self.new_rule_param_a).desired_width(180.0).hint_text("Param A"));
+                ui.add(egui::TextEdit::singleline(&mut self.new_rule_param_b).desired_width(180.0).hint_text("Param B"));
+                if ui.add(secondary_button("+ Add Rule", scale)).clicked() && !col_name.is_empty() {
+                    self.custom_rules.push(CustomValidationRule {
+                        id: format!("r-{}", Utc::now().timestamp_millis()),
+                        column: col_name.clone(),
+                        rule_type: self.new_rule_type,
+                        label: if self.new_rule_label.trim().is_empty() {
+                            format!("{col_name} {:?}", self.new_rule_type)
+                        } else {
+                            self.new_rule_label.trim().to_string()
+                        },
+                        param_a: self.new_rule_param_a.clone(),
+                        param_b: if self.new_rule_param_b.is_empty() { None } else { Some(self.new_rule_param_b.clone()) },
+                        param_c: None,
+                        param_d: None,
+                        enabled: true,
+                    });
+                    self.new_rule_label.clear();
+                    self.new_rule_param_a.clear();
+                    self.new_rule_param_b.clear();
+                    dirty = true;
+                }
+                if ui.add(primary_button("Run Rules", scale)).clicked() {
+                    if let Some(ds) = &self.dataset {
+                        self.rule_results = run_custom_rules(ds, &self.custom_rules);
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+            let mut remove_idx: Option<usize> = None;
+            for (idx, rule) in self.custom_rules.iter_mut().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.checkbox(&mut rule.enabled, &rule.label).changed() {
+                        dirty = true;
+                    }
+                    ui.label(RichText::new(format!("({} · {:?})", rule.column, rule.rule_type)).color(SLATE_MUTED));
+                    if let Some(res) = self.rule_results.iter().find(|r| r.rule_id == rule.id) {
+                        ui.colored_label(
+                            if res.failed > 0 { RED_TEXT } else { EMERALD_DARK },
+                            format!("{} ok / {} fail", res.passed, res.failed),
+                        );
+                    }
+                    if ui.add(danger_button("Delete", scale)).clicked() {
+                        remove_idx = Some(idx);
+                    }
+                });
+            }
+            if let Some(idx) = remove_idx {
+                self.custom_rules.remove(idx);
+                dirty = true;
+            }
+        });
+
+        if dirty {
+            self.sync_active_template();
+        }
+    }
+
+    fn render_schema_cast_body(&mut self, ui: &mut egui::Ui) {
+        self.draw_active_file_strip(ui);
+        if self.dataset.is_none() || self.cast_rules.is_empty() {
+            ui.label("No active file loaded. Open File -> Ingest & Queue from the top menu.");
+            return;
+        }
+        let mut dirty = false;
+
+        if let Some(tpl_label) = self.active_template_label() {
+            egui::Frame::none()
+                .fill(EMERALD_SOFT)
+                .stroke(Stroke::new(1.0, EMERALD_LIGHT_BORDER))
+                .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                .rounding(Rounding::same(5.0))
+                .show(ui, |ui| {
+                    ui.colored_label(EMERALD_DARK, format!("Auto-saving schema & cast edits to template: {tpl_label}"));
+                });
+            ui.add_space(8.0);
+        }
+
+        let scale = self.config.ui_button_scale;
+        let collapse_count = self.cast_rules.iter().filter(|r| r.collapse_whitespace).count();
+        let total_cols = self.cast_rules.len();
+        let mut all_collapsed = total_cols > 0 && collapse_count == total_cols;
+        egui::Frame::none()
+            .fill(EMERALD_SOFT)
+            .stroke(Stroke::new(1.0, EMERALD_LIGHT_BORDER))
+            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+            .rounding(Rounding::same(5.0))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut all_collapsed,
+                            RichText::new("Remove extra spaces for all columns (double, triple+ -> single space)").strong(),
+                        )
+                        .changed()
+                    {
+                        for r in &mut self.cast_rules {
+                            r.collapse_whitespace = all_collapsed;
+                        }
+                        dirty = true;
+                    }
+                    ui.colored_label(EMERALD_DARK, format!("({collapse_count}/{total_cols} cols)"));
+                    if ui.add(primary_button("Enable All", scale)).clicked() {
+                        for r in &mut self.cast_rules {
+                            r.collapse_whitespace = true;
+                        }
+                        dirty = true;
+                    }
+                    if ui.add(secondary_button("Disable All", scale)).clicked() {
+                        for r in &mut self.cast_rules {
+                            r.collapse_whitespace = false;
+                        }
+                        dirty = true;
+                    }
+                });
+            });
+        ui.add_space(10.0);
+
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            egui::Grid::new("cast_grid").striped(true).spacing([18.0, 10.0]).show(ui, |ui| {
+                ui.label(RichText::new("Column").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Detected").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Target Type").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("On Failure").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Collapse Spaces").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Status").strong().color(EMERALD_DARK));
+                ui.end_row();
+
+                for (i, rule) in self.cast_rules.iter_mut().enumerate() {
+                    if ui.selectable_label(self.selected_cast_col_idx == i, &rule.column).clicked() {
+                        self.selected_cast_col_idx = i;
+                    }
+                    ui.monospace(format!("{:?}", rule.source_type));
+                    let prev_target = rule.target_type;
+                    egui::ComboBox::from_id_salt(("cast_target", i))
+                        .selected_text(format!("{:?}", rule.target_type))
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for dt in [
+                                DataType::String,
+                                DataType::Int64,
+                                DataType::Float64,
+                                DataType::Decimal,
+                                DataType::Boolean,
+                                DataType::Date,
+                                DataType::Timestamp,
+                            ] {
+                                if ui.selectable_value(&mut rule.target_type, dt, format!("{dt:?}")).changed() {
+                                    dirty = true;
+                                }
+                            }
+                        });
+                    if rule.target_type != prev_target {
+                        rule.allow_lossy = lossy_warning(rule.source_type, rule.target_type).is_none();
+                        dirty = true;
+                    }
+                    egui::ComboBox::from_id_salt(("cast_fail", i))
+                        .selected_text(format!("{:?}", rule.on_failure))
+                        .width(160.0)
+                        .show_ui(ui, |ui| {
+                            for fp in [
+                                OnCastFailure::CoerceNull,
+                                OnCastFailure::RejectRow,
+                                OnCastFailure::DefaultValue,
+                                OnCastFailure::KeepRaw,
+                                OnCastFailure::AbortRun,
+                            ] {
+                                if ui.selectable_value(&mut rule.on_failure, fp, format!("{fp:?}")).changed() {
+                                    dirty = true;
+                                }
+                            }
+                        });
+                    if ui.checkbox(&mut rule.collapse_whitespace, "2+ -> 1").changed() {
+                        dirty = true;
+                    }
+                    if lossy_warning(rule.source_type, rule.target_type).is_some() {
+                        let ok = rule.allow_lossy && !rule.lossy_reason.trim().is_empty();
+                        ui.colored_label(if ok { AMBER_TEXT } else { RED_TEXT }, if ok { "lossy ok" } else { "confirm loss" });
+                    } else {
+                        ui.colored_label(EMERALD_DARK, "safe");
+                    }
+                    ui.end_row();
+                }
+            });
+
+            if let Some(rule) = self.cast_rules.get_mut(self.selected_cast_col_idx) {
+                ui.add_space(14.0);
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("Options for {} ({:?} -> {:?})", rule.column, rule.source_type, rule.target_type))
+                        .strong()
+                        .color(EMERALD_DARK),
+                );
+                if let Some(warn) = lossy_warning(rule.source_type, rule.target_type) {
+                    egui::Frame::none()
+                        .fill(AMBER_BG)
+                        .stroke(Stroke::new(1.0, AMBER_TEXT))
+                        .inner_margin(egui::Margin::same(10.0))
+                        .rounding(Rounding::same(5.0))
+                        .show(ui, |ui| {
+                            ui.colored_label(AMBER_TEXT, warn);
+                            if ui.checkbox(&mut rule.allow_lossy, "I am OK with potential data loss").changed() {
+                                dirty = true;
+                            }
+                            if rule.allow_lossy {
+                                ui.horizontal(|ui| {
+                                    ui.label("Approval reason:");
+                                    if ui.add(egui::TextEdit::singleline(&mut rule.lossy_reason).desired_width(340.0)).changed() {
+                                        dirty = true;
+                                    }
+                                });
+                            }
+                        });
+                }
+                if rule.target_type == DataType::Int64 {
+                    ui.horizontal(|ui| {
+                        ui.label("Rounding:");
+                        egui::ComboBox::from_id_salt("round_mode_combo")
+                            .selected_text(format!("{:?}", rule.rounding_mode))
+                            .width(160.0)
+                            .show_ui(ui, |ui| {
+                                for m in [RoundingMode::Round, RoundingMode::Truncate, RoundingMode::Floor, RoundingMode::Ceil] {
+                                    if ui.selectable_value(&mut rule.rounding_mode, m, format!("{m:?}")).changed() {
+                                        dirty = true;
+                                    }
+                                }
+                            });
+                    });
+                }
+                if ui.checkbox(&mut rule.strip_currency_and_commas, "Strip currency symbols & commas").changed() {
+                    dirty = true;
+                }
+                if ui.checkbox(&mut rule.trim_whitespace, "Trim leading & trailing whitespace").changed() {
+                    dirty = true;
+                }
+                if ui.checkbox(&mut rule.collapse_whitespace, "Remove extra spaces (double, triple+ -> single space)").changed() {
+                    dirty = true;
+                }
+
+                if let Some(ds) = &self.dataset {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Live Preview (first 6 rows)").strong());
+                    for (ri, row) in ds.rows.iter().take(6).enumerate() {
+                        let raw = row.get(self.selected_cast_col_idx).map(|s| s.as_str()).unwrap_or("");
+                        let out = apply_cast_to_cell(raw, rule);
+                        ui.monospace(format!("Row {}: '{}' -> '{}'{}", ri + 2, raw, out.value, if out.lossy { " (lossy)" } else { "" }));
+                    }
+                }
+            }
+        });
+
+        if dirty {
+            self.sync_active_template();
+        }
+    }
+
+    fn render_export_body(&mut self, ui: &mut egui::Ui) {
+        let scale = self.config.ui_button_scale;
+        self.draw_active_file_strip(ui);
+        let Some(ds) = &self.dataset else {
+            ui.label("No active file loaded. Open File -> Ingest & Queue from the top menu.");
+            return;
+        };
+        let preview = execute_transform(
+            ds,
+            &self.cast_rules,
+            self.config.strict_mode,
+            &self.pk_columns,
+            self.dedup_policy,
+            false,
+        );
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(EMERALD_DARK, RichText::new(format!("Clean Ready: {}", preview.summary.clean_rows)).strong());
+                ui.colored_label(RED_TEXT, RichText::new(format!("Rejected: {}", preview.summary.rejected_rows)).strong());
+                ui.label(format!("Deduped: {}", preview.summary.deduped_rows));
+                ui.colored_label(AMBER_TEXT, format!("Lossy: {}", preview.summary.lossy_conversions));
+            });
+            if !preview.summary.unacknowledged_lossy_columns.is_empty() {
+                ui.colored_label(
+                    RED_TEXT,
+                    format!(
+                        "Approval required in Validation -> Schema & Type Casting for lossy columns: {}",
+                        preview.summary.unacknowledged_lossy_columns.join(", ")
+                    ),
+                );
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Output Format (any input → any output):");
+                const EXPORT_FORMATS: &[(&str, &str)] = &[
+                    ("csv", "CSV (.csv)"),
+                    ("parquet", "Apache Parquet (.parquet)"),
+                    ("json", "JSON (.json)"),
+                    ("jsonl", "JSONL / NDJSON (.jsonl)"),
+                    ("xlsx", "Microsoft Excel (.xlsx)"),
+                    ("delta", "Delta Lake (folder)"),
+                    ("iceberg", "Apache Iceberg (folder)"),
+                    ("avro", "Apache Avro (.avro)"),
+                    ("orc", "Apache ORC (.orc)"),
+                    ("xml", "XML (.xml)"),
+                    ("feather", "Feather / Apache Arrow (.feather)"),
+                    ("gz", "Compressed Stream — Gzip (.csv.gz)"),
+                    ("zst", "Compressed Stream — Zstd (.csv.zst)"),
+                    ("fwf", "Fixed-Width / Mainframe Flat File (.fwf)"),
+                    ("sqlite", "SQLite Database (.sqlite)"),
+                ];
+                let current_label = EXPORT_FORMATS
+                    .iter()
+                    .find(|(id, _)| *id == self.export_format.as_str())
+                    .map(|(_, lbl)| *lbl)
+                    .unwrap_or("CSV (.csv)");
+                egui::ComboBox::from_id_salt("export_format_combo")
+                    .width(340.0)
+                    .selected_text(current_label)
+                    .show_ui(ui, |ui| {
+                        for (id, lbl) in EXPORT_FORMATS {
+                            ui.selectable_value(&mut self.export_format, (*id).to_string(), *lbl);
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Output Dir:");
+                ui.add(egui::TextEdit::singleline(&mut self.export_out_dir).desired_width(380.0));
+                if ui.add(secondary_button("Browse...", scale)).clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.export_out_dir = dir.display().to_string();
+                    }
+                }
+            });
+            ui.add_space(12.0);
+            if ui.add(primary_button("Export Cleaned File (Atomic + SHA-256)", scale)).clicked() {
+                self.run_export_pipeline();
+            }
+            if let Some(msg) = &self.export_notice {
+                ui.add_space(10.0);
+                ui.label(RichText::new(msg).color(EMERALD_DARK).strong());
+            }
+            if let Some(res) = &self.export_result {
+                ui.add_space(6.0);
+                ui.monospace(format!("Output SHA-256: {}", res.artifacts.cleaned_sha256));
+                if let Some(m) = &res.artifacts.manifest_file {
+                    ui.monospace(format!("Manifest:       {}", m.display()));
+                }
+                if let Some(q) = &res.artifacts.quarantine_file {
+                    ui.monospace(format!("Quarantine:     {}", q.display()));
+                }
+            }
+        });
+    }
+
+    fn render_report_body(&mut self, ui: &mut egui::Ui) {
+        let fs = self.config.ui_font_size;
+        self.draw_active_file_strip(ui);
+        let Some(ds) = &self.dataset else {
+            ui.label("No active file loaded. Open File -> Ingest & Queue from the top menu.");
+            return;
+        };
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.label(RichText::new("01. Lineage & Config Snapshot").strong().color(EMERALD_DARK).size(fs + 2.0));
+            ui.monospace(format!("File:     {}", ds.file_name));
+            ui.monospace(format!("Format:   {} ({})", ds.format.label, ds.format.rust_crate));
+            ui.monospace(format!("Size:     {} bytes", ds.file_size_bytes));
+            ui.monospace(format!("SHA-256:  {}", ds.sha256));
+            ui.monospace(format!("RAM Cap:  {} MB", self.config.max_ram_mb));
+            ui.monospace(format!("AuditDir: {}", self.config.audit_dir));
+            ui.add_space(14.0);
+            ui.label(RichText::new("02. Verification Summary").strong().color(EMERALD_DARK).size(fs + 2.0));
+            ui.monospace(format!("Health Checks: {} total", ds.health_checks.len()));
+            if let Some(pk) = &self.pk_result {
+                ui.monospace(format!("PK Check:      {} dup groups / {} nulls", pk.duplicate_key_groups, pk.null_key_rows));
+            }
+            ui.monospace(format!("Custom Rules:  {} evaluated", self.rule_results.len()));
+            if let Some(res) = &self.export_result {
+                ui.monospace(format!("Report MD:     {}", res.artifacts.report_md.display()));
+                ui.monospace(format!("Audit Bundle:  {}", res.artifacts.audit_bundle.display()));
+            }
+        });
+    }
+
+    fn render_audit_body(&mut self, ui: &mut egui::Ui) {
+        let scale = self.config.ui_button_scale;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.audit_filter, AuditFilter::All, "ALL");
+            ui.selectable_value(&mut self.audit_filter, AuditFilter::Action, "ACTION");
+            ui.selectable_value(&mut self.audit_filter, AuditFilter::Info, "INFO");
+            ui.selectable_value(&mut self.audit_filter, AuditFilter::Warn, "WARN");
+            ui.selectable_value(&mut self.audit_filter, AuditFilter::Error, "ERROR");
+            ui.selectable_value(&mut self.audit_filter, AuditFilter::Critical, "CRITICAL");
+            ui.add(egui::TextEdit::singleline(&mut self.audit_search).desired_width(220.0).hint_text("Search..."));
+            if ui.add(primary_button("Verify Chain", scale)).clicked() {
+                match verify_ndjson_chain(self.audit_sink.log_path()) {
+                    Ok((cnt, true, _)) => self.audit_verify_msg = Some(format!("Verified {cnt} chained events (OK).")),
+                    Ok((_, false, d)) => self.audit_verify_msg = Some(format!("CHAIN BREAK: {}", d.unwrap_or_default())),
+                    Err(e) => self.audit_verify_msg = Some(format!("Verify note: {e}")),
+                }
+            }
+        });
+        if let Some(msg) = &self.audit_verify_msg {
+            ui.colored_label(EMERALD_DARK, msg);
+        }
+        ui.separator();
+
+        let events = self.audit_sink.events();
+        let q = self.audit_search.to_lowercase();
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            egui::Grid::new("audit_grid").striped(true).spacing([16.0, 7.0]).show(ui, |ui| {
+                ui.label(RichText::new("When").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Level").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Producer").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Message").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Hash").strong().color(EMERALD_DARK));
+                ui.end_row();
+
+                for ev in events.iter().rev() {
+                    let sev_ok = match self.audit_filter {
+                        AuditFilter::All => true,
+                        AuditFilter::Action => ev.severity == AuditSeverity::Action,
+                        AuditFilter::Info => ev.severity == AuditSeverity::Info,
+                        AuditFilter::Warn => ev.severity == AuditSeverity::Warn,
+                        AuditFilter::Error => ev.severity == AuditSeverity::Error,
+                        AuditFilter::Critical => ev.severity == AuditSeverity::Critical,
+                    };
+                    if !sev_ok { continue; }
+                    if !q.is_empty() && !ev.message.to_lowercase().contains(&q) && !ev.producer.to_lowercase().contains(&q) {
+                        continue;
+                    }
+                    let color = match ev.severity {
+                        AuditSeverity::Error | AuditSeverity::Critical => RED_TEXT,
+                        AuditSeverity::Warn => AMBER_TEXT,
+                        AuditSeverity::Action => EMERALD_DARK,
+                        AuditSeverity::Info => SLATE_MUTED,
+                    };
+                    ui.monospace(&ev.timestamp[..ev.timestamp.len().min(19)]);
+                    ui.colored_label(color, RichText::new(format!("{:?}", ev.severity).to_uppercase()).strong());
+                    ui.monospace(&ev.producer);
+                    ui.label(&ev.message);
+                    ui.monospace(&ev.hash);
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn render_config_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let scale = self.config_draft.ui_button_scale;
+        let fs = self.config.ui_font_size;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.label(RichText::new("01. Display, Font Size & Button Size").strong().color(EMERALD_DARK).size(fs + 2.0));
+            egui::Frame::none()
+                .fill(EMERALD_SOFT)
+                .stroke(Stroke::new(1.0, EMERALD_LIGHT_BORDER))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(egui::Margin::same(14.0))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Font Size (pt):");
+                        ui.add(egui::Slider::new(&mut self.config_draft.ui_font_size, 13.0..=26.0).suffix(" pt"));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Button Size Scale:");
+                        ui.add(egui::Slider::new(&mut self.config_draft.ui_button_scale, 1.0..=1.8).suffix("x"));
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Presets:");
+                        if ui.add(secondary_button("Normal (14pt / 1.0x)", scale)).clicked() {
+                            self.config_draft.ui_font_size = 14.0;
+                            self.config_draft.ui_button_scale = 1.0;
+                        }
+                        if ui.add(secondary_button("Large (16pt / 1.25x)", scale)).clicked() {
+                            self.config_draft.ui_font_size = 16.0;
+                            self.config_draft.ui_button_scale = 1.25;
+                        }
+                        if ui.add(secondary_button("Extra Large (20pt / 1.5x)", scale)).clicked() {
+                            self.config_draft.ui_font_size = 20.0;
+                            self.config_draft.ui_button_scale = 1.5;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Click Save & Apply Config below to update fonts and buttons immediately across all forms.")
+                            .color(SLATE_MUTED),
+                    );
+                });
+
+            ui.add_space(16.0);
+            ui.label(RichText::new("02. Memory & Limits").strong().color(EMERALD_DARK).size(fs + 2.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Max RAM (MB):");
+                ui.add(egui::DragValue::new(&mut self.config_draft.max_ram_mb).range(256..=65536));
+                ui.label("Max File (MB):");
+                ui.add(egui::DragValue::new(&mut self.config_draft.max_file_size_mb).range(10..=5120));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Worker Threads:");
+                ui.add(egui::DragValue::new(&mut self.config_draft.worker_threads).range(1..=64));
+                ui.label("Yield (ms):");
+                ui.add(egui::DragValue::new(&mut self.config_draft.yield_ms).range(0..=500));
+            });
+
+            ui.add_space(14.0);
+            ui.label(RichText::new("03. Directories & Audit Format").strong().color(EMERALD_DARK).size(fs + 2.0));
+            ui.horizontal(|ui| { ui.label("Audit Dir:     "); ui.add(egui::TextEdit::singleline(&mut self.config_draft.audit_dir).desired_width(340.0)); });
+            ui.horizontal(|ui| { ui.label("Spill Dir:     "); ui.add(egui::TextEdit::singleline(&mut self.config_draft.spill_dir).desired_width(340.0)); });
+            ui.horizontal(|ui| { ui.label("Quarantine Dir:"); ui.add(egui::TextEdit::singleline(&mut self.config_draft.quarantine_dir).desired_width(340.0)); });
+            ui.horizontal(|ui| {
+                ui.label("Audit Format:");
+                ui.selectable_value(&mut self.config_draft.audit_format, AuditFormat::Ndjson, "NDJSON");
+                ui.selectable_value(&mut self.config_draft.audit_format, AuditFormat::Readable, "Readable .log");
+            });
+
+            ui.add_space(14.0);
+            ui.label(RichText::new("04. Enforcement Policies").strong().color(EMERALD_DARK).size(fs + 2.0));
+            ui.checkbox(&mut self.config_draft.audit_mask_pii, "Mask PII inside audit logs");
+            ui.checkbox(&mut self.config_draft.strict_mode, "Strict mode (abort on first cast error)");
+            ui.checkbox(&mut self.config_draft.read_only_source, "Read-only source lock");
+            ui.checkbox(&mut self.config_draft.export_checksum_sidecar, "Write .manifest.json checksum sidecar");
+
+            ui.add_space(16.0);
+            if ui.add(primary_button("Save & Apply Config", scale)).clicked() {
+                let issues = self.config_draft.validate();
+                if let Some(first) = issues.first() {
+                    self.config_notice = Some(format!("Invalid config ({}): {}", first.field, first.message));
+                } else {
+                    match self.config_draft.save_toml(&self.config_path) {
+                        Ok(_) => {
+                            self.config = self.config_draft.clone();
+                            apply_cleanquery_theme(ctx, self.config.ui_font_size, self.config.ui_button_scale);
+                            self.config_notice = Some(format!(
+                                "Saved cleanquery-filescrub.toml & applied ({:.0}pt font, {:.2}x button scale).",
+                                self.config.ui_font_size, self.config.ui_button_scale
+                            ));
+                            FormAudit::new(self.audit_sink.clone(), "EngineConfig").action(format!(
+                                "Updated config: RAM {} MB, font {:.0}pt, buttons {:.2}x.",
+                                self.config.max_ram_mb, self.config.ui_font_size, self.config.ui_button_scale
+                            ));
+                        }
+                        Err(e) => self.config_notice = Some(format!("Failed to save config: {e}")),
+                    }
+                }
+            }
+            if let Some(msg) = &self.config_notice {
+                ui.add_space(8.0);
+                ui.colored_label(EMERALD_DARK, msg);
+            }
+        });
+    }
+
+    fn render_about_app_body(&self, ui: &mut egui::Ui) {
+        let fs = self.config.ui_font_size;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if let Some(tex) = &self.branding.banner {
+                let avail_w = ui.available_width().min(980.0);
+                let aspect = tex.size_vec2().x / tex.size_vec2().y.max(1.0);
+                let h = (avail_w / aspect).min(180.0);
+                egui::Frame::none()
+                    .stroke(Stroke::new(1.5, EMERALD_ACCENT))
+                    .rounding(Rounding::same(6.0))
+                    .show(ui, |ui| {
+                        ui.image((tex.id(), Vec2::new(avail_w, h)));
+                    });
+                ui.add_space(16.0);
+            }
+
+            ui.horizontal(|ui| {
+                if let Some(tex) = &self.branding.logo_square {
+                    egui::Frame::none()
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(2.0, EMERALD_PRIMARY))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.image((tex.id(), Vec2::new(92.0, 92.0)));
+                        });
+                }
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("CleanQuery-FileScrub").strong().size(fs + 8.0).color(EMERALD_PRIMARY));
+                    ui.label(RichText::new("Version 0.1.0 · Pure Rust Native Windows MDI Workbench").strong().color(SLATE_TEXT));
+                    ui.label(
+                        RichText::new("Built with eframe / egui / rfd — zero Node.js, WebView, or JavaScript runtime.")
+                            .color(SLATE_MUTED),
+                    );
+                    ui.label(
+                        RichText::new("Config-Governed · Tamper-Evident SHA-256 Hash-Chain Audited")
+                            .color(EMERALD_DARK),
+                    );
+                });
+            });
+
+            ui.add_space(18.0);
+            ui.separator();
+            ui.add_space(12.0);
+            ui.label(RichText::new("Core Capabilities").strong().color(EMERALD_DARK).size(fs + 2.0));
+            ui.add_space(6.0);
+            ui.label("• Single-file read & profiling with magic-byte sniffing and SHA-256 fingerprinting.");
+            ui.label("• Composite Primary Key checks, deduplication policies, and custom validation rules.");
+            ui.label("• Lossy-safe type casting with explicit approval reasons and live 6-row preview.");
+            ui.label("• Atomic temp-file + fsync + rename exports with manifest sidecars and quarantine CSV.");
+            ui.label("• Tamper-evident append-only audit logs with rolling SHA-256 hash-chain verification.");
+        });
+    }
+
+    fn render_about_us_body(&self, ui: &mut egui::Ui) {
+        let fs = self.config.ui_font_size;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if let Some(tex) = &self.branding.mdi_bg {
+                let avail_w = ui.available_width().min(980.0);
+                let aspect = tex.size_vec2().x / tex.size_vec2().y.max(1.0);
+                let h = (avail_w / aspect).min(200.0);
+                egui::Frame::none()
+                    .stroke(Stroke::new(1.5, EMERALD_ACCENT))
+                    .rounding(Rounding::same(6.0))
+                    .show(ui, |ui| {
+                        ui.image((tex.id(), Vec2::new(avail_w, h)));
+                    });
+                ui.add_space(16.0);
+            }
+
+            ui.horizontal(|ui| {
+                if let Some(tex) = &self.branding.logo_square {
+                    egui::Frame::none()
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(2.0, EMERALD_PRIMARY))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.image((tex.id(), Vec2::new(88.0, 88.0)));
+                        });
+                }
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("About Us").strong().size(fs + 8.0).color(EMERALD_PRIMARY));
+                    ui.label(RichText::new("CleanQuery-FileScrub Engineering Team").strong().color(SLATE_TEXT));
+                    ui.label(
+                        RichText::new("Reliable, auditable, local-first data quality tooling built for Windows enterprises.")
+                            .color(SLATE_MUTED),
+                    );
+                });
+            });
+
+            ui.add_space(18.0);
+            ui.separator();
+            ui.add_space(12.0);
+            egui::Frame::none()
+                .fill(EMERALD_SOFT)
+                .stroke(Stroke::new(1.0, EMERALD_LIGHT_BORDER))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(egui::Margin::same(16.0))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Our Mission").strong().color(EMERALD_DARK).size(fs + 2.0));
+                    ui.add_space(6.0);
+                    ui.label(
+                        "CleanQuery-FileScrub empowers analysts and data engineers to inspect, validate, standardize, and export critical datasets locally — with full schema governance, explicit lossy-cast approvals, and verifiable SHA-256 audit trails.",
+                    );
+                });
+        });
+    }
+}
+
+impl eframe::App for CleanQueryApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.draw_menu_bar(ctx);
+        self.draw_status_bar(ctx);
+
+        let mut mdi_rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1000.0, 600.0));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color32::from_rgb(7, 36, 30)))
+            .show(ctx, |ui| {
+                mdi_rect = ui.max_rect();
+                self.draw_mdi_background(ui, mdi_rect);
+
+                if let Some(kind) = self.active_form {
+                    let mut close_clicked = false;
+                    let margin = 8.0;
+                    let inner_rect = Rect::from_min_max(
+                        Pos2::new(mdi_rect.min.x + margin, mdi_rect.min.y + margin),
+                        Pos2::new(
+                            (mdi_rect.max.x - margin).max(mdi_rect.min.x + 220.0),
+                            (mdi_rect.max.y - margin).max(mdi_rect.min.y + 180.0),
+                        ),
+                    );
+                    let title_h = (36.0 * self.config.ui_button_scale.max(1.0)).min(52.0);
+                    let title_rect = Rect::from_min_max(
+                        inner_rect.min,
+                        Pos2::new(inner_rect.max.x, (inner_rect.min.y + title_h).min(inner_rect.max.y)),
+                    );
+                    let body_rect = Rect::from_min_max(
+                        Pos2::new(inner_rect.min.x + 2.0, title_rect.max.y),
+                        Pos2::new(inner_rect.max.x - 2.0, inner_rect.max.y - 2.0),
+                    );
+
+                    // Paint full-size maximized child form container (expands 100% horizontally AND vertically)
+                    let painter = ui.painter_at(inner_rect);
+                    painter.rect_filled(inner_rect, Rounding::same(6.0), Color32::WHITE);
+                    painter.rect_stroke(inner_rect, Rounding::same(6.0), Stroke::new(2.0, EMERALD_PRIMARY));
+                    painter.rect_filled(
+                        title_rect,
+                        Rounding { nw: 6.0, ne: 6.0, sw: 0.0, se: 0.0 },
+                        EMERALD_PRIMARY,
+                    );
+
+                    // Title bar content
+                    let title_inner = title_rect.shrink2(Vec2::new(12.0, 4.0));
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(title_inner), |ui| {
+                        ui.set_min_size(title_inner.size());
+                        ui.horizontal_centered(|ui| {
+                            if let Some(tex) = &self.branding.logo_square {
+                                ui.image((tex.id(), Vec2::new(22.0, 22.0)));
+                            }
+                            ui.label(
+                                RichText::new(kind.title())
+                                    .color(Color32::WHITE)
+                                    .strong()
+                                    .size((self.config.ui_font_size + 1.0).max(16.0)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let close_btn = egui::Button::new(
+                                    RichText::new("  X  ").color(Color32::WHITE).strong(),
+                                )
+                                .fill(Color32::from_rgb(6, 95, 70))
+                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 160)))
+                                .rounding(Rounding::same(4.0));
+                                if ui.add(close_btn).on_hover_text("Close form").clicked() {
+                                    close_clicked = true;
+                                }
+                            });
+                        });
+                    });
+
+                    // Body content strictly filling full width AND full remaining height
+                    let body_inner = body_rect.shrink(14.0);
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body_inner), |ui| {
+                        ui.set_min_size(body_inner.size());
+                        ui.set_max_size(body_inner.size());
+                        ui.vertical(|ui| match kind {
+                            FormKind::Ingest => self.render_ingest_body(ui),
+                            FormKind::Health => self.render_health_body(ui),
+                            FormKind::Summary => self.render_summary_body(ui),
+                            FormKind::PkChecks => self.render_pk_checks_body(ui),
+                            FormKind::SchemaCast => self.render_schema_cast_body(ui),
+                            FormKind::Export => self.render_export_body(ui),
+                            FormKind::Report => self.render_report_body(ui),
+                            FormKind::Audit => self.render_audit_body(ui),
+                            FormKind::Config => self.render_config_body(ui, ctx),
+                            FormKind::AboutApp => self.render_about_app_body(ui),
+                            FormKind::AboutUs => self.render_about_us_body(ui),
+                        });
+                    });
+
+                    if close_clicked {
+                        FormAudit::new(self.audit_sink.clone(), "MdiShell")
+                            .action(format!("Closed form '{}'.", kind.title()));
+                        self.active_form = None;
+                    }
+                } else {
+                    let center_pos = egui::pos2(mdi_rect.center().x, mdi_rect.max.y - 84.0);
+                    egui::Area::new(egui::Id::new("mdi_empty_hint"))
+                        .fixed_pos(center_pos - Vec2::new(260.0, 26.0))
+                        .show(ctx, |ui| {
+                            egui::Frame::none()
+                                .fill(Color32::from_rgba_unmultiplied(4, 34, 26, 220))
+                                .stroke(Stroke::new(1.5, EMERALD_ACCENT))
+                                .rounding(Rounding::same(6.0))
+                                .inner_margin(egui::Margin::symmetric(18.0, 10.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Open any form from the top MDI menus (File, Validation, Output, Governance, About).")
+                                            .color(Color32::WHITE),
+                                    );
+                                });
+                        });
+                }
+            });
+
+        self.draw_mismatch_modal(ctx, mdi_rect);
+    }
+}
+
+fn primary_button(label: &str, scale: f32) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(label.to_string()).color(Color32::WHITE).strong())
+        .fill(EMERALD_PRIMARY)
+        .stroke(Stroke::new(1.5, EMERALD_DARK))
+        .rounding(Rounding::same(6.0))
+        .min_size(Vec2::new(0.0, 32.0 * scale))
+}
+
+fn secondary_button(label: &str, scale: f32) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(label.to_string()).color(EMERALD_DARK).strong())
+        .fill(EMERALD_SOFT)
+        .stroke(Stroke::new(1.4, EMERALD_BORDER))
+        .rounding(Rounding::same(6.0))
+        .min_size(Vec2::new(0.0, 32.0 * scale))
+}
+
+fn danger_button(label: &str, scale: f32) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(label.to_string()).color(Color32::WHITE).strong())
+        .fill(RED_TEXT)
+        .stroke(Stroke::new(1.5, RED_DARK))
+        .rounding(Rounding::same(6.0))
+        .min_size(Vec2::new(0.0, 30.0 * scale))
+}
+
+fn apply_popup_menu_visuals(ui: &mut egui::Ui) {
+    let v = ui.visuals_mut();
+    v.widgets.inactive.weak_bg_fill = Color32::WHITE;
+    v.widgets.inactive.bg_fill = Color32::WHITE;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::TRANSPARENT);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, SLATE_TEXT);
+    v.widgets.hovered.weak_bg_fill = EMERALD_SOFT;
+    v.widgets.hovered.bg_fill = EMERALD_SOFT;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, EMERALD_ACCENT);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, EMERALD_DARK);
+}
+
+fn apply_cleanquery_theme(ctx: &egui::Context, font_size: f32, button_scale: f32) {
+    let fs = font_size.clamp(13.0, 26.0);
+    let bs = button_scale.clamp(1.0, 1.8);
+
+    let mut style = (*ctx.style()).clone();
+    style.text_styles.insert(TextStyle::Heading, FontId::proportional(fs + 6.0));
+    style.text_styles.insert(TextStyle::Body, FontId::proportional(fs));
+    style.text_styles.insert(TextStyle::Button, FontId::proportional(fs));
+    style.text_styles.insert(TextStyle::Monospace, FontId::monospace((fs - 1.0).max(12.0)));
+    style.text_styles.insert(TextStyle::Small, FontId::proportional((fs - 2.0).max(11.5)));
+
+    style.spacing.button_padding = Vec2::new(16.0 * bs, 7.5 * bs);
+    style.spacing.item_spacing = Vec2::new(10.0 * bs, 8.0 * bs);
+    style.spacing.interact_size = Vec2::new(48.0 * bs, 30.0 * bs);
+    style.spacing.icon_width = 18.0 * bs;
+    style.spacing.icon_width_inner = 10.0 * bs;
+    style.spacing.combo_height = 240.0 * bs;
+
+    let mut visuals = egui::Visuals::light();
+    visuals.selection.bg_fill = EMERALD_PRIMARY;
+    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+
+    visuals.widgets.inactive.bg_fill = EMERALD_SOFT;
+    visuals.widgets.inactive.weak_bg_fill = EMERALD_SOFT;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.2, EMERALD_PRIMARY);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, EMERALD_DARK);
+    visuals.widgets.inactive.rounding = Rounding::same(6.0);
+
+    visuals.widgets.hovered.bg_fill = EMERALD_ACCENT;
+    visuals.widgets.hovered.weak_bg_fill = EMERALD_ACCENT;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.5, EMERALD_DARK);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.hovered.rounding = Rounding::same(6.0);
+
+    visuals.widgets.active.bg_fill = EMERALD_PRIMARY;
+    visuals.widgets.active.weak_bg_fill = EMERALD_PRIMARY;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5, EMERALD_DARK);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.rounding = Rounding::same(6.0);
+
+    visuals.widgets.open.bg_fill = EMERALD_PRIMARY;
+    visuals.widgets.open.weak_bg_fill = EMERALD_PRIMARY;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.5, EMERALD_DARK);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.open.rounding = Rounding::same(6.0);
+
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, SLATE_BORDER);
+    visuals.widgets.noninteractive.rounding = Rounding::same(4.0);
+
+    visuals.window_fill = Color32::WHITE;
+    visuals.window_stroke = Stroke::new(1.8, EMERALD_PRIMARY);
+    visuals.window_rounding = Rounding::same(6.0);
+    visuals.window_shadow = egui::epaint::Shadow {
+        offset: Vec2::new(0.0, 6.0),
+        blur: 18.0,
+        spread: 0.0,
+        color: Color32::from_black_alpha(75),
+    };
+
+    style.visuals = visuals;
+    ctx.set_style(style);
+}
+
+fn uv_cover(img_size: Vec2, rect_size: Vec2) -> Rect {
+    let img_aspect = img_size.x / img_size.y.max(1.0);
+    let rect_aspect = rect_size.x / rect_size.y.max(1.0);
+    if img_aspect > rect_aspect {
+        let vis_w = rect_aspect / img_aspect;
+        let pad = (1.0 - vis_w) * 0.5;
+        Rect::from_min_max(Pos2::new(pad, 0.0), Pos2::new(1.0 - pad, 1.0))
+    } else {
+        let vis_h = img_aspect / rect_aspect;
+        let pad = (1.0 - vis_h) * 0.5;
+        Rect::from_min_max(Pos2::new(0.0, pad), Pos2::new(1.0, 1.0 - pad))
+    }
+}
+
+fn load_texture_from_bytes(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    Some(ctx.load_texture(name, color_image, TextureOptions::LINEAR))
+}
+
+fn load_all_templates(dir: &Path) -> Vec<(PathBuf, RuleTemplate)> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                if let Ok(tpl) = load_template(&path) {
+                    out.push((path, tpl));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn slugify(name: &str) -> String {
+    let s: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let trimmed = s.trim_matches('_').to_string();
+    if trimmed.is_empty() { "template".to_string() } else { trimmed }
+}
+`,
+  };
+}

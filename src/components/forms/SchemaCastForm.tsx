@@ -1,0 +1,496 @@
+import React, { useState } from 'react';
+import { DataType, FileSession, OnCastFailure, RoundingMode, TypeCastRule } from '../../types';
+import { applyCastToCell, getLossyCastWarning } from '../../engine/fileEngine';
+
+interface SchemaCastFormProps {
+  session: FileSession | null;
+  castRules: TypeCastRule[];
+  strictMode: boolean;
+  appliedTemplateName?: string;
+  onUpdateCastRule: (column: string, patch: Partial<TypeCastRule>) => void;
+  onUpdateAllCastRules: (patch: Partial<TypeCastRule>) => void;
+}
+
+const DATA_TYPES: DataType[] = ['String', 'Int64', 'Float64', 'Decimal', 'Boolean', 'Date', 'Timestamp'];
+
+const FAILURE_POLICIES: Array<{ value: OnCastFailure; label: string }> = [
+  { value: 'coerce_null', label: 'Coerce to Null' },
+  { value: 'reject_row', label: 'Reject Row (Quarantine)' },
+  { value: 'default_value', label: 'Use Default Value' },
+  { value: 'keep_raw', label: 'Keep Raw & Flag' },
+  { value: 'abort_run', label: 'Abort Run' },
+];
+
+const ROUNDING_MODES: Array<{ value: RoundingMode; label: string }> = [
+  { value: 'round', label: 'Round nearest (42.6 → 43)' },
+  { value: 'truncate', label: 'Truncate toward 0 (42.9 → 42)' },
+  { value: 'floor', label: 'Floor down (-42.1 → -43)' },
+  { value: 'ceil', label: 'Ceiling up (42.1 → 43)' },
+];
+
+export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
+  session,
+  castRules,
+  strictMode,
+  appliedTemplateName,
+  onUpdateCastRule,
+  onUpdateAllCastRules,
+}) => {
+  const [selectedCol, setSelectedCol] = useState<string>('');
+
+  if (!session || !session.isTextParsed) {
+    return (
+      <div className="py-12 text-center space-y-2">
+        <p className="text-slate-700 font-medium">Load a file to configure column data types, casting options, and enforcement policies.</p>
+        {!session && (
+          <p className="text-slate-500 italic">Open <strong>File → Ingest &amp; Queue</strong> from the top MDI menu bar to load a dataset.</p>
+        )}
+      </div>
+    );
+  }
+
+  const activeCol = selectedCol && castRules.some((r) => r.column === selectedCol)
+    ? selectedCol
+    : castRules[0]?.column ?? '';
+  const activeRule = castRules.find((r) => r.column === activeCol);
+  const colIdx = activeRule ? session.headers.indexOf(activeRule.column) : -1;
+  const activeLossy = activeRule ? getLossyCastWarning(activeRule.sourceType, activeRule.targetType) : { lossy: false };
+
+  const previewRows =
+    activeRule && colIdx >= 0
+      ? session.rows.slice(0, 8).map((row, idx) => {
+          const raw = row[colIdx] ?? '';
+          return { rowNum: idx + 2, raw, result: applyCastToCell(raw, activeRule) };
+        })
+      : [];
+
+  const handleTargetChange = (rule: TypeCastRule, targetType: DataType) => {
+    const lossCheck = getLossyCastWarning(rule.sourceType, targetType);
+    // When switching to a lossy cast, prompt explicit user consent before exporting
+    onUpdateCastRule(rule.column, {
+      targetType,
+      allowLossy: lossCheck.lossy ? false : true,
+    });
+  };
+
+  return (
+    <div className="space-y-4 text-[13px]">
+      {appliedTemplateName ? (
+        <div className="px-3 py-2 bg-emerald-50/70 border border-[#10B981]/50 rounded-md text-[12px] text-[#065f46]">
+          Auto-saving schema &amp; cast edits directly to template <span className="font-mono font-semibold">{appliedTemplateName}</span>.
+        </div>
+      ) : (
+        <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-md text-[12px] text-slate-600">
+          No template attached — edits apply to this session only.
+        </div>
+      )}
+
+      {strictMode && (
+        <div className="px-3 py-2 bg-amber-50 border border-amber-200 rounded-md text-[12px] text-amber-900">
+          Strict mode is ON in Engine Config: export will abort on the first casting error regardless of per-column policy.
+        </div>
+      )}
+
+      {/* Bulk Whitespace Normalization Toolbar (All Columns) */}
+      {(() => {
+        const collapseCount = castRules.filter((r) => Boolean(r.collapseWhitespace)).length;
+        const allCollapsed = castRules.length > 0 && collapseCount === castRules.length;
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 bg-emerald-50/60 border border-[#10B981]/50 rounded-md">
+            <label className="flex items-center gap-2.5 cursor-pointer font-medium text-slate-900">
+              <input
+                type="checkbox"
+                checked={allCollapsed}
+                onChange={(e) => onUpdateAllCastRules({ collapseWhitespace: e.target.checked })}
+                className="rounded border-[#047857] accent-[#047857] w-4 h-4"
+              />
+              <span>
+                Remove extra spaces for <strong>all columns</strong>{' '}
+                <span className="text-slate-600 font-normal">
+                  (double, triple, or more spaces → single space)
+                </span>
+              </span>
+            </label>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="font-mono text-[#065f46] font-semibold tabular-nums">
+                {collapseCount}/{castRules.length} cols
+              </span>
+              <button
+                type="button"
+                onClick={() => onUpdateAllCastRules({ collapseWhitespace: true })}
+                className="bg-[#047857] hover:bg-[#10B981] text-white font-semibold border border-[#065f46] rounded-md transition-colors whitespace-nowrap"
+              >
+                Enable All
+              </button>
+              <button
+                type="button"
+                onClick={() => onUpdateAllCastRules({ collapseWhitespace: false })}
+                className="bg-[#ecfdf5] hover:bg-[#10B981] hover:text-white text-[#065f46] font-semibold border border-[#047857] rounded-md transition-colors whitespace-nowrap"
+              >
+                Disable All
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* Column table */}
+        <div className="lg:col-span-7 overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="bg-emerald-50/50 border-b border-emerald-200/80 text-[12px] text-[#065f46]">
+                <th className="py-2 pl-2 pr-2 font-medium">Column</th>
+                <th className="py-2 pr-2 font-medium">Detected</th>
+                <th className="py-2 pr-2 font-medium">Target Type</th>
+                <th className="py-2 pr-2 font-medium">On Failure</th>
+                <th className="py-2 pr-2 font-medium text-center">Collapse Spaces</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {castRules.map((rule) => {
+                const isSel = rule.column === activeCol;
+                const lossy = getLossyCastWarning(rule.sourceType, rule.targetType).lossy;
+                return (
+                  <tr
+                    key={rule.column}
+                    onClick={() => setSelectedCol(rule.column)}
+                    className={`cursor-pointer ${isSel ? 'bg-emerald-50/80' : 'hover:bg-emerald-50/35'}`}
+                  >
+                    <td className="py-2 pl-2 pr-2 font-mono text-[12px] font-medium text-slate-900">
+                      {rule.column}
+                      {lossy && (
+                        <span
+                          className={`ml-1.5 text-[10.5px] font-sans font-medium ${
+                            rule.allowLossy ? 'text-amber-700' : 'text-red-700'
+                          }`}
+                        >
+                          {rule.allowLossy ? '(lossy ok)' : '(confirm loss)'}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2 pr-2 font-mono text-[11px] text-slate-500">{rule.sourceType}</td>
+                    <td className="py-2 pr-2">
+                      <select
+                        value={rule.targetType}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => handleTargetChange(rule, e.target.value as DataType)}
+                        className="px-2 py-1 text-[12px] border border-slate-300 rounded bg-white font-mono"
+                      >
+                        {DATA_TYPES.map((t) => (
+                          <option key={t} value={t}>{t}</option>
+                        ))}
+                      </select>
+                    </td>
+                    <td className="py-2 pr-2">
+                      <select
+                        value={rule.onFailure}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => onUpdateCastRule(rule.column, { onFailure: e.target.value as OnCastFailure })}
+                        className="px-2 py-1 text-[12px] border border-slate-300 rounded bg-white"
+                      >
+                        {FAILURE_POLICIES.map((p) => (
+                          <option key={p.value} value={p.value}>{p.label}</option>
+                        ))}
+                      </select>
+                    </td>
+                    <td className="py-2 pr-2 text-center" onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(rule.collapseWhitespace)}
+                        aria-label={`Collapse multiple spaces in ${rule.column}`}
+                        title="Replace double, triple, or more spaces with a single space"
+                        onChange={(e) => onUpdateCastRule(rule.column, { collapseWhitespace: e.target.checked })}
+                        className="rounded border-slate-300 accent-[#047857] w-4 h-4 cursor-pointer"
+                      />
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Column Casting Options + Live Before/After Preview */}
+        {activeRule && (
+          <div className="lg:col-span-5 space-y-4 border-t lg:border-t-0 lg:border-l border-slate-200 pt-4 lg:pt-0 lg:pl-5">
+            <div>
+              <div className="text-[12px] text-[#065f46] font-medium">Casting Options for</div>
+              <div className="text-[15px] font-mono font-semibold text-slate-900">
+                {activeRule.column} ({activeRule.sourceType} → {activeRule.targetType})
+              </div>
+            </div>
+
+            {/* Lossy Conversion Warning + Explicit User Consent + Approval Reason */}
+            {activeLossy.lossy && (
+              <div className="p-3 bg-amber-50 border border-amber-200 rounded-md space-y-2 text-[12px] text-amber-950">
+                <div className="font-semibold">Potential Data Loss Detected</div>
+                <p className="leading-relaxed text-amber-900">{activeLossy.warning}</p>
+                <label className="flex items-center gap-2 cursor-pointer font-medium text-slate-900">
+                  <input
+                    type="checkbox"
+                    checked={activeRule.allowLossy}
+                    onChange={(e) => onUpdateCastRule(activeRule.column, { allowLossy: e.target.checked })}
+                    className="rounded border-amber-400"
+                  />
+                  <span>I am OK with potential data loss on this column</span>
+                </label>
+                {activeRule.allowLossy && (
+                  <label className="block">
+                    <span className="text-[11px] text-amber-900 font-medium">Approval reason (stamped into Audit Log &amp; Report)</span>
+                    <input
+                      type="text"
+                      value={activeRule.lossyReason || ''}
+                      onChange={(e) => onUpdateCastRule(activeRule.column, { lossyReason: e.target.value })}
+                      placeholder="e.g. Whole-dollar reporting approved by Finance"
+                      className="mt-1 w-full px-2 py-1.5 text-[12px] bg-white border border-amber-300 rounded text-slate-900"
+                    />
+                  </label>
+                )}
+              </div>
+            )}
+
+            <div className="space-y-2.5 text-[12px]">
+              <label className="block">
+                <span className="text-slate-600">Value Mapping / Normalization (optional)</span>
+                <input
+                  type="text"
+                  value={activeRule.valueMap || ''}
+                  onChange={(e) => onUpdateCastRule(activeRule.column, { valueMap: e.target.value })}
+                  placeholder="e.g. NA-EAST=USE, NA-WEST=USW, settled=SETTLED"
+                  className="mt-0.5 w-full px-2 py-1.5 border border-slate-300 rounded font-mono text-[11.5px]"
+                />
+              </label>
+
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={activeRule.trimWhitespace}
+                  onChange={(e) => onUpdateCastRule(activeRule.column, { trimWhitespace: e.target.checked })}
+                  className="rounded border-slate-300 accent-[#047857]"
+                />
+                <span>Trim leading &amp; trailing whitespace</span>
+              </label>
+
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(activeRule.collapseWhitespace)}
+                  onChange={(e) => onUpdateCastRule(activeRule.column, { collapseWhitespace: e.target.checked })}
+                  className="rounded border-slate-300 accent-[#047857]"
+                />
+                <span>Remove extra spaces (double, triple+ → single space)</span>
+              </label>
+
+              {activeRule.onFailure === 'default_value' && (
+                <label className="block">
+                  <span className="text-slate-600">Default Fallback Value</span>
+                  <input
+                    type="text"
+                    value={activeRule.defaultValue}
+                    onChange={(e) => onUpdateCastRule(activeRule.column, { defaultValue: e.target.value })}
+                    className="mt-1 w-full px-2 py-1.5 border border-slate-300 rounded font-mono"
+                  />
+                </label>
+              )}
+
+              {(activeRule.targetType === 'Int64' || activeRule.targetType === 'Float64' || activeRule.targetType === 'Decimal') && (
+                <div className="space-y-2 pt-2 border-t border-slate-100">
+                  <div className="font-medium text-slate-800">Numeric Casting Options</div>
+                  {activeRule.targetType === 'Int64' && (
+                    <label className="block">
+                      <span className="text-slate-600">Float / Decimal → Int Rounding Mode</span>
+                      <select
+                        value={activeRule.roundingMode}
+                        onChange={(e) => onUpdateCastRule(activeRule.column, { roundingMode: e.target.value as RoundingMode })}
+                        className="mt-0.5 w-full px-2 py-1.5 border border-slate-300 rounded bg-white"
+                      >
+                        {ROUNDING_MODES.map((m) => (
+                          <option key={m.value} value={m.value}>{m.label}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={activeRule.stripCurrencyAndCommas}
+                      onChange={(e) => onUpdateCastRule(activeRule.column, { stripCurrencyAndCommas: e.target.checked })}
+                      className="rounded border-slate-300 accent-[#047857]"
+                    />
+                    <span>Strip currency symbols ($ € £ ¥) &amp; thousands commas</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={activeRule.parenAsNegative}
+                      onChange={(e) => onUpdateCastRule(activeRule.column, { parenAsNegative: e.target.checked })}
+                      className="rounded border-slate-300 accent-[#047857]"
+                    />
+                    <span>Treat accounting parentheses (123.45) as negative</span>
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="block">
+                      <span className="text-slate-600">Decimal Separator</span>
+                      <select
+                        value={activeRule.decimalSeparator}
+                        onChange={(e) => onUpdateCastRule(activeRule.column, { decimalSeparator: e.target.value as '.' | ',' })}
+                        className="mt-0.5 w-full px-2 py-1 border border-slate-300 rounded bg-white font-mono"
+                      >
+                        <option value=".">Dot (1,234.56)</option>
+                        <option value=",">Comma (1.234,56)</option>
+                      </select>
+                    </label>
+                    {activeRule.targetType !== 'Int64' && (
+                      <label className="block">
+                        <span className="text-slate-600">Decimal Places</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={8}
+                          value={activeRule.decimalPlaces}
+                          onChange={(e) => onUpdateCastRule(activeRule.column, { decimalPlaces: Number(e.target.value) })}
+                          className="mt-0.5 w-full px-2 py-1 border border-slate-300 rounded font-mono tabular-nums"
+                        />
+                      </label>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {activeRule.targetType === 'String' && (
+                <div className="space-y-2 pt-2 border-t border-slate-100">
+                  <div className="font-medium text-slate-800">Int / Float → String Formatting Options</div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="block">
+                      <span className="text-slate-600">Zero-Pad Width</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={24}
+                        value={activeRule.padWidth}
+                        onChange={(e) => onUpdateCastRule(activeRule.column, { padWidth: Number(e.target.value) })}
+                        className="mt-0.5 w-full px-2 py-1 border border-slate-300 rounded font-mono tabular-nums"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="text-slate-600">Decimal Places</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={8}
+                        value={activeRule.decimalPlaces}
+                        onChange={(e) => onUpdateCastRule(activeRule.column, { decimalPlaces: Number(e.target.value) })}
+                        className="mt-0.5 w-full px-2 py-1 border border-slate-300 rounded font-mono tabular-nums"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="text-slate-600">Prefix</span>
+                      <input
+                        type="text"
+                        value={activeRule.prefix}
+                        onChange={(e) => onUpdateCastRule(activeRule.column, { prefix: e.target.value })}
+                        placeholder="e.g. WH-"
+                        className="mt-0.5 w-full px-2 py-1 border border-slate-300 rounded font-mono"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="text-slate-600">Suffix</span>
+                      <input
+                        type="text"
+                        value={activeRule.suffix}
+                        onChange={(e) => onUpdateCastRule(activeRule.column, { suffix: e.target.value })}
+                        className="mt-0.5 w-full px-2 py-1 border border-slate-300 rounded font-mono"
+                      />
+                    </label>
+                  </div>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={activeRule.thousandsSeparator}
+                      onChange={(e) => onUpdateCastRule(activeRule.column, { thousandsSeparator: e.target.checked })}
+                      className="rounded border-slate-300 accent-[#047857]"
+                    />
+                    <span>Insert thousands separator (1,000)</span>
+                  </label>
+                </div>
+              )}
+
+              {activeRule.targetType === 'Boolean' && (
+                <div className="space-y-2 pt-2 border-t border-slate-100">
+                  <div className="font-medium text-slate-800">Boolean Token Mapping</div>
+                  <label className="block">
+                    <span className="text-slate-600">True Tokens (comma-separated)</span>
+                    <input
+                      type="text"
+                      value={activeRule.trueTokens}
+                      onChange={(e) => onUpdateCastRule(activeRule.column, { trueTokens: e.target.value })}
+                      className="mt-0.5 w-full px-2 py-1 border border-slate-300 rounded font-mono"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-slate-600">False Tokens (comma-separated)</span>
+                    <input
+                      type="text"
+                      value={activeRule.falseTokens}
+                      onChange={(e) => onUpdateCastRule(activeRule.column, { falseTokens: e.target.value })}
+                      className="mt-0.5 w-full px-2 py-1 border border-slate-300 rounded font-mono"
+                    />
+                  </label>
+                </div>
+              )}
+
+              {(activeRule.targetType === 'Date' || activeRule.targetType === 'Timestamp') && (
+                <div className="space-y-2 pt-2 border-t border-slate-100">
+                  <div className="font-medium text-slate-800">Date Parse Format</div>
+                  <select
+                    value={activeRule.dateFormat}
+                    onChange={(e) => onUpdateCastRule(activeRule.column, { dateFormat: e.target.value as TypeCastRule['dateFormat'] })}
+                    className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white font-mono"
+                  >
+                    <option value="auto">Auto (ISO / US / EU)</option>
+                    <option value="YYYY-MM-DD">YYYY-MM-DD</option>
+                    <option value="MM/DD/YYYY">MM/DD/YYYY</option>
+                    <option value="DD/MM/YYYY">DD/MM/YYYY</option>
+                  </select>
+                </div>
+              )}
+            </div>
+
+            {/* Live Before -> After Preview */}
+            <div className="border-t border-slate-200 pt-3">
+              <div className="text-[11px] font-medium text-slate-500 mb-1.5">Live Preview (first 8 rows)</div>
+              <div className="border border-slate-200 rounded divide-y divide-slate-100 text-[11px] font-mono tabular-nums">
+                {previewRows.map((p) => (
+                  <div key={p.rowNum} className="grid grid-cols-12 px-2 py-1 items-center gap-1">
+                    <span className="col-span-2 text-slate-400">#{p.rowNum}</span>
+                    <span className="col-span-4 truncate text-slate-600">{p.raw || '∅'}</span>
+                    <span className="col-span-1 text-slate-300">→</span>
+                    <span
+                      className={`col-span-5 truncate ${
+                        !p.result.ok
+                          ? 'text-red-700'
+                          : p.result.lossy
+                          ? 'text-amber-700 font-medium'
+                          : 'text-slate-900 font-medium'
+                      }`}
+                    >
+                      {p.result.ok ? (
+                        <>
+                          {p.result.value || '∅'}
+                          {p.result.lossy && <span className="font-sans text-[10px] ml-1">(lossy)</span>}
+                        </>
+                      ) : (
+                        `ERR (${p.result.reason})`
+                      )}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

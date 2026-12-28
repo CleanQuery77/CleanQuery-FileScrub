@@ -1,0 +1,82 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #f8fafc;
+    color: #0f172a;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #cbd5e1 transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: #cbd5e1;
+    border-radius: 4px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: #94a3b8;
+  }
+}
+
+.mdi-form-body {
+  font-size: var(--cq-font-size, 15px);
+}
+
+.mdi-form-body > div,
+.mdi-form-body > form {
+  font-size: var(--cq-font-size, 15px);
+}
+
+.mdi-form-body button {
+  font-size: max(12px, calc(var(--cq-font-size, 15px) - 1px));
+  padding-left: var(--cq-btn-px, 16px);
+  padding-right: var(--cq-btn-px, 16px);
+  padding-top: var(--cq-btn-py, 8px);
+  padding-bottom: var(--cq-btn-py, 8px);
+}
+
+.mdi-form-body input[type="text"],
+.mdi-form-body input[type="number"],
+.mdi-form-body select {
+  font-size: max(12px, calc(var(--cq-font-size, 15px) - 1px));
+  padding-top: calc(var(--cq-btn-py, 8px) * 0.75);
+  padding-bottom: calc(var(--cq-btn-py, 8px) * 0.75);
+}
+
+.mdi-form-body th,
+.mdi-form-body td {
+  font-size: max(12px, calc(var(--cq-font-size, 15px) - 1px));
+}
+
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

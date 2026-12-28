@@ -1,0 +1,6 @@
+{
+  "name": "CleanQuery-FileScrub",
+  "description": "CleanQuery-FileScrub local-first Rust data file workbench prototype and architecture blueprint for large-file ingestion, health checks, schema enforcement, pluggable auditing, and reusable rule templates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

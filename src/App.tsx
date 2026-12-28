@@ -1,0 +1,1182 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  FileCheck2,
+} from 'lucide-react';
+import {
+  AuditEvent,
+  BatchRunEntry,
+  CheckpointState,
+  CustomValidationRule,
+  DedupPolicy,
+  EngineConfig,
+  FileSession,
+  FormId,
+  IngestProgress,
+  MdiWindowState,
+  PkCheckResult,
+  RuleCheckResult,
+  RuleTemplate,
+  TopView,
+  TypeCastRule,
+} from './types';
+import { audit } from './engine/audit';
+import { computeChunkSizeBytes, formatBytes, loadConfig, saveConfig } from './engine/config';
+import {
+  buildDefaultCastRules,
+  generateTestCsvString,
+  ingestBlobStreaming,
+  runCustomRules,
+  runPkCheck,
+} from './engine/fileEngine';
+import { clearCheckpoint, loadCheckpoint, saveCheckpoint } from './engine/governance';
+import { loadTemplates, saveTemplates } from './engine/templates';
+import { exportRustProjectZip } from './engine/rustExporter';
+import { MdiWindow } from './components/MdiWindow';
+import { IngestForm, IngestTemplateChoice } from './components/forms/IngestForm';
+import { HealthCheckForm } from './components/forms/HealthCheckForm';
+import { FileSummaryForm } from './components/forms/FileSummaryForm';
+import { PkChecksForm } from './components/forms/PkChecksForm';
+import { SchemaCastForm } from './components/forms/SchemaCastForm';
+import { ExportForm } from './components/forms/ExportForm';
+import { ReportForm } from './components/forms/ReportForm';
+import { AuditLogForm } from './components/forms/AuditLogForm';
+import { ConfigForm } from './components/forms/ConfigForm';
+import { AboutAppForm, AboutUsForm } from './components/forms/AboutUsForm';
+import { TopMdiMenuBar } from './components/TopMdiMenuBar';
+import { ArchitectureView } from './components/views/ArchitectureView';
+import { FormatsView } from './components/views/FormatsView';
+import { StackAndRisksView } from './components/views/StackAndRisksView';
+
+const MDI_BG_URL = '/assets/aistudio/image_8c1f3dbe-no-metadata_ff3e983f.jpg';
+
+const INITIAL_WINDOWS: Record<FormId, Omit<MdiWindowState, 'zIndex'>> = {
+  ingest: { id: 'ingest', title: 'Ingest & Queue', shortTitle: 'Ingest', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: true },
+  health: { id: 'health', title: 'File Health Check', shortTitle: 'Health', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
+  summary: { id: 'summary', title: 'File Summary & Column Profile', shortTitle: 'Summary', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
+  pk_checks: { id: 'pk_checks', title: 'Primary Key & Custom Checks', shortTitle: 'PK Checks', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
+  schema_cast: { id: 'schema_cast', title: 'Schema & Type Casting', shortTitle: 'Schema', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
+  export: { id: 'export', title: 'Export Cleaned File', shortTitle: 'Export', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
+  report: { id: 'report', title: 'Overall Run Report', shortTitle: 'Report', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
+  audit: { id: 'audit', title: 'Audit Log Viewer', shortTitle: 'Audit Log', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
+  config: { id: 'config', title: 'Engine Config', shortTitle: 'Config', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
+  about_app: { id: 'about_app', title: 'About CleanQuery-FileScrub', shortTitle: 'About App', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
+  about_us: { id: 'about_us', title: 'About Us', shortTitle: 'About Us', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
+};
+
+const shellAudit = audit.forForm('MdiShell');
+
+export default function App() {
+  const [topView, setTopView] = useState<TopView>('workbench');
+  const [config, setConfig] = useState<EngineConfig>(() => {
+    const c = loadConfig();
+    audit.setMaskPii(c.auditMaskPii);
+    return c;
+  });
+  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>(() => audit.getEvents());
+  const [templates, setTemplates] = useState<RuleTemplate[]>(() => loadTemplates());
+
+  const [session, setSession] = useState<FileSession | null>(null);
+  const [appliedTemplateId, setAppliedTemplateId] = useState<string | null>(null);
+  const [appliedTemplateName, setAppliedTemplateName] = useState<string | undefined>(undefined);
+  const [templateChoice, setTemplateChoice] = useState<IngestTemplateChoice>(() => ({
+    mode: 'unset',
+    existingTemplateId: loadTemplates()[0]?.id ?? '',
+    newTemplateName: '',
+    newTemplateDescription: '',
+  }));
+  const [pkColumns, setPkColumns] = useState<string[]>([]);
+  const [dedupPolicy, setDedupPolicy] = useState<DedupPolicy>('none');
+  const [customRules, setCustomRules] = useState<CustomValidationRule[]>([]);
+  const [pkResult, setPkResult] = useState<PkCheckResult | null>(null);
+  const [ruleResults, setRuleResults] = useState<RuleCheckResult[]>([]);
+  const [castRules, setCastRules] = useState<TypeCastRule[]>([]);
+  const [checkpoint, setCheckpoint] = useState<CheckpointState | null>(() => loadCheckpoint());
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchLog, setBatchLog] = useState<BatchRunEntry[]>([]);
+  const [appClosed, setAppClosed] = useState(false);
+  const [exportingRust, setExportingRust] = useState(false);
+  const [rustExportNote, setRustExportNote] = useState<string | null>(null);
+  const [pendingMismatch, setPendingMismatch] = useState<{
+    session: FileSession;
+    template: RuleTemplate;
+    missingFromFile: string[];
+    extraInFile: string[];
+    defaultCastRules: TypeCastRule[];
+    skippedFiles: string[];
+  } | null>(null);
+
+  const [progress, setProgress] = useState<IngestProgress>({
+    status: 'idle',
+    fileName: '',
+    bytesRead: 0,
+    totalBytes: 0,
+    rowsParsed: 0,
+    percent: 0,
+    chunkSizeBytes: computeChunkSizeBytes(config),
+    effectiveYieldMs: config.yieldMs,
+    elapsedMs: 0,
+    skippedFiles: [],
+  });
+
+  const cancelSignalRef = useRef<{ cancelled: boolean }>({ cancelled: false });
+  const zCounterRef = useRef(20);
+
+  const [windows, setWindows] = useState<Record<FormId, MdiWindowState>>(() => {
+    const out = {} as Record<FormId, MdiWindowState>;
+    (Object.keys(INITIAL_WINDOWS) as FormId[]).forEach((k, idx) => {
+      out[k] = { ...INITIAL_WINDOWS[k], zIndex: k === 'ingest' ? 12 : idx + 1 };
+    });
+    return out;
+  });
+
+  useEffect(() => {
+    return audit.subscribe((events) => setAuditEvents(events));
+  }, []);
+
+  const focusWindow = (id: FormId) => {
+    const nextZ = ++zCounterRef.current;
+    setWindows((prev) => {
+      const next = { ...prev };
+      (Object.keys(next) as FormId[]).forEach((k) => {
+        next[k] = {
+          ...next[k],
+          isOpen: k === id,
+          minimized: false,
+          maximized: true,
+          zIndex: k === id ? nextZ : next[k].zIndex,
+        };
+      });
+      return next;
+    });
+  };
+
+  const openForm = (id: FormId) => {
+    const wasOpen = windows[id].isOpen;
+    setTopView('workbench');
+    focusWindow(id);
+    if (!wasOpen) {
+      shellAudit.action(`Opened maximized form "${windows[id].title}".`);
+    }
+  };
+
+  const closeWindow = (id: FormId) => {
+    setWindows((prev) => ({
+      ...prev,
+      [id]: { ...prev[id], isOpen: false, minimized: false, maximized: true },
+    }));
+    shellAudit.action(`Closed form "${windows[id].title}".`);
+  };
+
+  const handleSaveConfig = (next: EngineConfig) => {
+    setConfig(next);
+    saveConfig(next);
+    audit.setMaskPii(next.auditMaskPii);
+    audit.forForm('EngineConfig').action(
+      `Updated config: RAM ${next.maxRamMb} MB, max file ${next.maxFileSizeMb} MB, font=${next.uiFontSize}px, buttons=${next.uiButtonScale}, auditDir=${next.auditDir}, strict=${next.strictMode}, maskPii=${next.auditMaskPii}.`
+    );
+  };
+
+  const startIngestion = async (params: {
+    blob: Blob;
+    fileName: string;
+    sourceLabel: FileSession['sourceLabel'];
+    skippedFiles?: string[];
+    seedSampleRules?: boolean;
+  }) => {
+    const ingestAudit = audit.forForm('IngestEngine');
+    const cid = audit.newCorrelationId('ing');
+    cancelSignalRef.current = { cancelled: false };
+
+    const skipped = params.skippedFiles ?? [];
+    if (skipped.length > 0) {
+      ingestAudit.warn(
+        `Multiple files selected; single-file policy selected last file "${params.fileName}" and skipped: ${skipped.join(', ')}.`,
+        'E-ING-010'
+      );
+    }
+
+    ingestAudit.info(
+      `Starting chunked ingestion for "${params.fileName}" (${formatBytes(params.blob.size)}), RAM cap ${config.maxRamMb} MB, slice ${formatBytes(computeChunkSizeBytes(config))}.`,
+      cid
+    );
+
+    setProgress({
+      status: 'reading',
+      fileName: params.fileName,
+      bytesRead: 0,
+      totalBytes: params.blob.size,
+      rowsParsed: 0,
+      percent: 0,
+      chunkSizeBytes: computeChunkSizeBytes(config),
+      effectiveYieldMs: config.yieldMs,
+      elapsedMs: 0,
+      skippedFiles: skipped,
+    });
+
+    let lastBytes = 0;
+    let lastRows = 0;
+
+    try {
+      const nextSession = await ingestBlobStreaming({
+        file: params.blob,
+        fileName: params.fileName,
+        config,
+        sourceLabel: params.sourceLabel,
+        skippedFiles: skipped,
+        signal: cancelSignalRef.current,
+        onProgress: (info) => {
+          lastBytes = info.bytesRead;
+          lastRows = info.rowsParsed;
+          setProgress({
+            status: 'reading',
+            fileName: params.fileName,
+            bytesRead: info.bytesRead,
+            totalBytes: info.totalBytes,
+            rowsParsed: info.rowsParsed,
+            percent: info.totalBytes > 0 ? Math.round((info.bytesRead / info.totalBytes) * 100) : 100,
+            chunkSizeBytes: info.chunkSizeBytes,
+            effectiveYieldMs: info.effectiveYieldMs,
+            elapsedMs: info.elapsedMs,
+            skippedFiles: skipped,
+          });
+        },
+        onCheckpoint: (bytesRead, rowsParsed) => {
+          lastBytes = bytesRead;
+          lastRows = rowsParsed;
+          const cp: CheckpointState = {
+            fileName: params.fileName,
+            fileSizeBytes: params.blob.size,
+            lastByteOffset: bytesRead,
+            rowsProcessed: rowsParsed,
+            savedAt: new Date().toISOString(),
+            reason: 'in_progress',
+          };
+          saveCheckpoint(cp);
+          setCheckpoint(cp);
+        },
+      });
+
+      const defaultCastRules = buildDefaultCastRules(nextSession);
+      let nextPkCols = nextSession.headers.slice(0, 1);
+      let nextDedupPolicy: DedupPolicy = 'none';
+      let nextCustomRules: CustomValidationRule[] = [];
+      let nextCastRules = defaultCastRules;
+      let nextAppliedId: string | null = null;
+      let nextAppliedName: string | undefined = undefined;
+
+      if (params.seedSampleRules && nextSession.isTextParsed) {
+        nextPkCols = ['order_id', 'line_no'].filter((c) => nextSession.headers.includes(c));
+        nextCustomRules = [
+          {
+            id: 'seed-email',
+            column: 'customer_email',
+            type: 'regex',
+            label: 'Valid customer email format',
+            paramA: '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$',
+            enabled: true,
+          },
+          {
+            id: 'seed-status',
+            column: 'status',
+            type: 'enum',
+            label: 'Allowed order statuses',
+            paramA: 'settled,pending,refunded,hold',
+            enabled: true,
+          },
+          {
+            id: 'seed-wh',
+            column: 'warehouse_id',
+            type: 'not_null',
+            label: 'Warehouse ID required',
+            paramA: '',
+            enabled: true,
+          },
+        ];
+      }
+
+      // Check existing template column compatibility BEFORE committing session
+      if (nextSession.isTextParsed && templateChoice.mode === 'existing') {
+        const tpl =
+          templates.find((t) => t.id === templateChoice.existingTemplateId) ?? templates[0];
+        if (tpl) {
+          const tplCols = tpl.castRules.map((c) => c.column);
+          const fileColSet = new Set(nextSession.headers);
+          const tplColSet = new Set(tplCols);
+          const missingFromFile = tplCols.filter((c) => !fileColSet.has(c));
+          const extraInFile = nextSession.headers.filter((c) => !tplColSet.has(c));
+
+          if (missingFromFile.length > 0 || extraInFile.length > 0) {
+            ingestAudit.warn(
+              `Column mismatch between template "${tpl.name}" v${tpl.version} and file "${nextSession.fileName}". Missing: [${missingFromFile.join(', ') || 'none'}], New: [${extraInFile.join(', ') || 'none'}]. Awaiting user decision (Continue/Overwrite or Abort/Close).`,
+              'E-TPL-002'
+            );
+            setPendingMismatch({
+              session: nextSession,
+              template: tpl,
+              missingFromFile,
+              extraInFile,
+              defaultCastRules,
+              skippedFiles: skipped,
+            });
+            setProgress((prev) => ({
+              ...prev,
+              status: 'paused',
+              bytesRead: nextSession.fileSizeBytes,
+              totalBytes: nextSession.fileSizeBytes,
+              rowsParsed: nextSession.totalRows,
+              percent: 100,
+              elapsedMs: nextSession.elapsedMs,
+            }));
+            return null;
+          }
+
+          const matchedPk = tpl.pkColumns.filter((c) => nextSession.headers.includes(c));
+          nextPkCols = matchedPk;
+          nextDedupPolicy = tpl.dedupPolicy ?? 'none';
+          nextCustomRules = tpl.customRules.map((r) => ({ ...r }));
+          nextCastRules = defaultCastRules.map((current) => {
+            const match = tpl.castRules.find((c) => c.column === current.column);
+            return match ? { ...current, ...match, sourceType: current.sourceType } : current;
+          });
+          nextAppliedId = tpl.id;
+          nextAppliedName = `${tpl.name} v${tpl.version}`;
+          ingestAudit.info(
+            `Auto-applied template "${tpl.name}" v${tpl.version} during ingestion (${matchedPk.length} PK cols matched).`
+          );
+        }
+      } else if (nextSession.isTextParsed && templateChoice.mode === 'new') {
+        const tplName = templateChoice.newTemplateName.trim();
+        if (tplName) {
+          const now = new Date().toISOString();
+          const existing = templates.find((t) => t.name.toLowerCase() === tplName.toLowerCase());
+          const newTpl: RuleTemplate = {
+            id: existing ? existing.id : `tpl-${Date.now().toString(36)}`,
+            name: tplName,
+            version: existing ? existing.version + 1 : 1,
+            description: templateChoice.newTemplateDescription.trim(),
+            createdAt: existing ? existing.createdAt : now,
+            updatedAt: now,
+            pkColumns: [...nextPkCols],
+            dedupPolicy: nextDedupPolicy,
+            customRules: nextCustomRules.map((r) => ({ ...r })),
+            castRules: nextCastRules.map((r) => ({ ...r })),
+          };
+          const updatedTemplates = existing
+            ? templates.map((t) => (t.id === existing.id ? newTpl : t))
+            : [newTpl, ...templates];
+          setTemplates(updatedTemplates);
+          saveTemplates(updatedTemplates);
+          nextAppliedId = newTpl.id;
+          nextAppliedName = `${newTpl.name} v${newTpl.version}`;
+          setTemplateChoice((prev) => ({
+            ...prev,
+            mode: 'existing',
+            existingTemplateId: newTpl.id,
+            newTemplateName: '',
+            newTemplateDescription: '',
+          }));
+          ingestAudit.action(`Created new rule template "${newTpl.name}" v${newTpl.version} on ingest.`);
+        }
+      } else if (templateChoice.mode === 'none') {
+        ingestAudit.info(`User chose to ingest "${nextSession.fileName}" with no rule template.`);
+      }
+
+      setSession(nextSession);
+      setCastRules(nextCastRules);
+      setPkColumns(nextPkCols);
+      setDedupPolicy(nextDedupPolicy);
+      setCustomRules(nextCustomRules);
+      setAppliedTemplateId(nextAppliedId);
+      setAppliedTemplateName(nextAppliedName);
+
+      if (nextSession.isTextParsed && nextPkCols.length > 0 && (params.seedSampleRules || nextAppliedName)) {
+        setPkResult(runPkCheck(nextSession, nextPkCols));
+      } else {
+        setPkResult(null);
+      }
+      if (nextSession.isTextParsed && nextCustomRules.length > 0) {
+        setRuleResults(runCustomRules(nextSession, nextCustomRules));
+      } else {
+        setRuleResults([]);
+      }
+
+      clearCheckpoint();
+      setCheckpoint(null);
+
+      setProgress({
+        status: nextSession.isTextParsed ? 'completed' : 'metadata_only',
+        fileName: nextSession.fileName,
+        bytesRead: nextSession.fileSizeBytes,
+        totalBytes: nextSession.fileSizeBytes,
+        rowsParsed: nextSession.totalRows,
+        percent: 100,
+        chunkSizeBytes: computeChunkSizeBytes(config),
+        effectiveYieldMs: config.yieldMs,
+        elapsedMs: nextSession.elapsedMs,
+        skippedFiles: skipped,
+      });
+
+      const warnCount = nextSession.healthChecks.filter((h) => h.status === 'warn').length;
+      const failCount = nextSession.healthChecks.filter((h) => h.status === 'fail').length;
+      ingestAudit.info(
+        `Ingestion complete for "${nextSession.fileName}" (${nextSession.totalRows.toLocaleString()} rows, ${nextSession.totalColumns} cols, ${nextSession.elapsedMs} ms). Health checks: ${warnCount} warn, ${failCount} fail.`
+      );
+      return nextSession;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isCancelled = cancelSignalRef.current.cancelled;
+
+      // Rejecting corrupt / structurally invalid files: ensure nothing remains ingested
+      setSession(null);
+      setPkResult(null);
+      setRuleResults([]);
+      setPendingMismatch(null);
+      setAppliedTemplateId(null);
+      setAppliedTemplateName(undefined);
+
+      if (isCancelled) {
+        const savedCp: CheckpointState = {
+          fileName: params.fileName,
+          fileSizeBytes: params.blob.size,
+          lastByteOffset: lastBytes,
+          rowsProcessed: lastRows,
+          savedAt: new Date().toISOString(),
+          reason: 'cancelled',
+        };
+        saveCheckpoint(savedCp);
+        setCheckpoint(savedCp);
+      } else {
+        clearCheckpoint();
+        setCheckpoint(null);
+      }
+
+      setProgress((prev) => ({
+        ...prev,
+        status: isCancelled ? 'cancelled' : 'error',
+        percent: isCancelled ? prev.percent : 0,
+        rowsParsed: isCancelled ? prev.rowsParsed : 0,
+        errorMessage: isCancelled ? undefined : msg,
+      }));
+      if (isCancelled) {
+        ingestAudit.warn(`Ingestion cancelled by user for "${params.fileName}".`, 'E-ING-099');
+      } else {
+        ingestAudit.error(`Ingestion rejected for "${params.fileName}": ${msg}`, 'E-ING-001');
+      }
+      return null;
+    }
+  };
+
+  const isTemplateChoiceValid =
+    templateChoice.mode === 'none' ||
+    (templateChoice.mode === 'existing' &&
+      templates.some((t) => t.id === (templateChoice.existingTemplateId || templates[0]?.id))) ||
+    (templateChoice.mode === 'new' && templateChoice.newTemplateName.trim().length > 0);
+
+  const handleConfirmOverwriteTemplate = () => {
+    if (!pendingMismatch) return;
+    const { session: nextSession, template: tpl, defaultCastRules, skippedFiles } = pendingMismatch;
+    const fileColSet = new Set(nextSession.headers);
+    const nextPkCols = tpl.pkColumns.filter((c) => fileColSet.has(c));
+    const resolvedPkCols = nextPkCols.length > 0 ? nextPkCols : nextSession.headers.slice(0, 1);
+    const nextDedupPolicy: DedupPolicy = tpl.dedupPolicy ?? 'none';
+    const nextCustomRules = tpl.customRules
+      .filter((r) => fileColSet.has(r.column) && (!r.paramB || r.type === 'min_max' || r.type === 'length' || fileColSet.has(r.paramB)))
+      .map((r) => ({ ...r }));
+    const nextCastRules = defaultCastRules.map((current) => {
+      const match = tpl.castRules.find((c) => c.column === current.column);
+      return match ? { ...current, ...match } : current;
+    });
+
+    const overwritten: RuleTemplate = {
+      ...tpl,
+      version: tpl.version + 1,
+      updatedAt: new Date().toISOString(),
+      pkColumns: [...resolvedPkCols],
+      dedupPolicy: nextDedupPolicy,
+      customRules: nextCustomRules.map((r) => ({ ...r })),
+      castRules: nextCastRules.map((r) => ({ ...r })),
+    };
+
+    const updatedTemplates = templates.map((t) => (t.id === tpl.id ? overwritten : t));
+    setTemplates(updatedTemplates);
+    saveTemplates(updatedTemplates);
+
+    setSession(nextSession);
+    setCastRules(nextCastRules);
+    setPkColumns(resolvedPkCols);
+    setDedupPolicy(nextDedupPolicy);
+    setCustomRules(nextCustomRules);
+    setAppliedTemplateId(overwritten.id);
+    setAppliedTemplateName(`${overwritten.name} v${overwritten.version}`);
+    setPkResult(resolvedPkCols.length > 0 ? runPkCheck(nextSession, resolvedPkCols) : null);
+    setRuleResults(nextCustomRules.length > 0 ? runCustomRules(nextSession, nextCustomRules) : []);
+
+    clearCheckpoint();
+    setCheckpoint(null);
+    setPendingMismatch(null);
+
+    setProgress({
+      status: 'completed',
+      fileName: nextSession.fileName,
+      bytesRead: nextSession.fileSizeBytes,
+      totalBytes: nextSession.fileSizeBytes,
+      rowsParsed: nextSession.totalRows,
+      percent: 100,
+      chunkSizeBytes: computeChunkSizeBytes(config),
+      effectiveYieldMs: config.yieldMs,
+      elapsedMs: nextSession.elapsedMs,
+      skippedFiles,
+    });
+
+    audit.forForm('RuleTemplates').action(
+      `User chose Continue on column mismatch: overwrote template "${overwritten.name}" to v${overwritten.version} using schema from "${nextSession.fileName}" (${nextSession.totalColumns} columns).`
+    );
+  };
+
+  const handleAbortMismatchAndClose = () => {
+    const tplName = pendingMismatch?.template.name ?? 'template';
+    const fileName = pendingMismatch?.session.fileName ?? 'file';
+    audit.forForm('AppLifecycle').warn(
+      `APP_SHUTDOWN: User aborted due to column mismatch between "${tplName}" and "${fileName}". Closing CleanQuery-FileScrub.`,
+      'E-TPL-099'
+    );
+    setPendingMismatch(null);
+    setSession(null);
+    setProgress((prev) => ({ ...prev, status: 'cancelled' }));
+    setAppClosed(true);
+    try {
+      window.close();
+    } catch {
+      // Browsers may block closing tabs not opened by script; closed view acts as fallback
+    }
+  };
+
+  const handleSelectFiles = (files: File[]) => {
+    if (files.length === 0) return;
+    if (!isTemplateChoiceValid) {
+      setTopView('workbench');
+      focusWindow('ingest');
+      audit.forForm('IngestEngine').warn('Blocked file selection: user must select a Rule Template option first.', 'E-TPL-001');
+      return;
+    }
+    setTopView('workbench');
+    focusWindow('ingest');
+
+    if (batchMode && files.length > 1) {
+      void (async () => {
+        const entries: BatchRunEntry[] = [];
+        audit.forForm('IngestEngine').info(`Starting sequential batch queue of ${files.length} files (one at a time).`);
+        for (const f of files) {
+          const res = await startIngestion({
+            blob: f,
+            fileName: f.name,
+            sourceLabel: 'Uploaded File',
+          });
+          if (res) {
+            entries.push({
+              id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+              fileName: res.fileName,
+              sizeBytes: res.fileSizeBytes,
+              rows: res.totalRows,
+              cols: res.totalColumns,
+              healthWarnings: res.healthChecks.filter((h) => h.status === 'warn').length,
+              healthFails: res.healthChecks.filter((h) => h.status === 'fail').length,
+              elapsedMs: res.elapsedMs,
+              status: 'ok',
+              message: res.isTextParsed ? 'Parsed' : 'Header only',
+            });
+          } else {
+            entries.push({
+              id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+              fileName: f.name,
+              sizeBytes: f.size,
+              rows: 0,
+              cols: 0,
+              healthWarnings: 0,
+              healthFails: 0,
+              elapsedMs: 0,
+              status: 'error',
+              message: 'Stopped / Paused',
+            });
+          }
+          setBatchLog([...entries]);
+          if (cancelSignalRef.current.cancelled) break;
+        }
+      })();
+      return;
+    }
+
+    // Requirement #5 default: if multiple files selected, process the LAST one
+    const chosen = files[files.length - 1];
+    const skipped = files.slice(0, -1).map((f) => f.name);
+    void startIngestion({
+      blob: chosen,
+      fileName: chosen.name,
+      sourceLabel: 'Uploaded File',
+      skippedFiles: skipped,
+    });
+  };
+
+  const handleGenerateTestDataset = (rows: number) => {
+    if (!isTemplateChoiceValid) {
+      setTopView('workbench');
+      focusWindow('ingest');
+      audit.forForm('IngestEngine').warn('Blocked test dataset generation: user must select a Rule Template option first.', 'E-TPL-001');
+      return;
+    }
+    const csv = generateTestCsvString(rows);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    void startIngestion({
+      blob,
+      fileName: `orders_ledger_${rows}rows.csv`,
+      sourceLabel: 'Generated Test Dataset',
+      seedSampleRules: true,
+    });
+  };
+
+  const handleCancelIngest = () => {
+    cancelSignalRef.current.cancelled = true;
+  };
+
+  const handleRunPkCheck = () => {
+    if (!session || pkColumns.length === 0) return;
+    const res = runPkCheck(session, pkColumns);
+    setPkResult(res);
+    audit.forForm('PkChecks').action(
+      `Executed PK check on [${pkColumns.join(', ')}]: ${res.duplicateKeyGroups} dup groups, ${res.duplicateRowCount} extra rows, ${res.nullKeyRows} null key rows.`
+    );
+  };
+
+  const handleRunCustomRules = () => {
+    if (!session) return;
+    const res = runCustomRules(session, customRules);
+    setRuleResults(res);
+    const totalFail = res.reduce((acc, r) => acc + r.failed, 0);
+    audit.forForm('PkChecks').action(
+      `Evaluated ${res.length} custom validation rules (${totalFail} total failing cell checks).`
+    );
+  };
+
+  const syncActiveTemplate = (
+    patch: Partial<Pick<RuleTemplate, 'pkColumns' | 'dedupPolicy' | 'customRules' | 'castRules'>>
+  ) => {
+    if (!appliedTemplateId) return;
+    setTemplates((prev) => {
+      const next = prev.map((t) => {
+        if (t.id !== appliedTemplateId) return t;
+        return {
+          ...t,
+          updatedAt: new Date().toISOString(),
+          ...(patch.pkColumns !== undefined ? { pkColumns: [...patch.pkColumns] } : {}),
+          ...(patch.dedupPolicy !== undefined ? { dedupPolicy: patch.dedupPolicy } : {}),
+          ...(patch.customRules !== undefined ? { customRules: patch.customRules.map((r) => ({ ...r })) } : {}),
+          ...(patch.castRules !== undefined ? { castRules: patch.castRules.map((r) => ({ ...r })) } : {}),
+        };
+      });
+      saveTemplates(next);
+      return next;
+    });
+  };
+
+  const handleUpdateCastRule = (column: string, patch: Partial<TypeCastRule>) => {
+    setCastRules((prev) => {
+      const next = prev.map((r) => (r.column === column ? { ...r, ...patch } : r));
+      syncActiveTemplate({ castRules: next });
+      return next;
+    });
+    audit.forForm('SchemaCast').action(
+      `Updated cast rule for "${column}": ${Object.entries(patch)
+        .map(([k, v]) => `${k}=${String(v)}`)
+        .join(', ')}${appliedTemplateId ? ' (synced to active template).' : '.'}`
+    );
+  };
+
+  const handleUpdateAllCastRules = (patch: Partial<TypeCastRule>) => {
+    setCastRules((prev) => {
+      const next = prev.map((r) => ({ ...r, ...patch }));
+      syncActiveTemplate({ castRules: next });
+      return next;
+    });
+    audit.forForm('SchemaCast').action(
+      `Updated ALL columns cast rule: ${Object.entries(patch)
+        .map(([k, v]) => `${k}=${String(v)}`)
+        .join(', ')}${appliedTemplateId ? ' (synced to active template).' : '.'}`
+    );
+  };
+
+  const handleSaveTemplate = (name: string, description: string) => {
+    const now = new Date().toISOString();
+    const existing = templates.find((t) => t.name.toLowerCase() === name.toLowerCase());
+    const tpl: RuleTemplate = {
+      id: existing ? existing.id : `tpl-${Date.now().toString(36)}`,
+      name,
+      version: existing ? existing.version + 1 : 1,
+      description,
+      createdAt: existing ? existing.createdAt : now,
+      updatedAt: now,
+      pkColumns: [...pkColumns],
+      dedupPolicy,
+      customRules: customRules.map((r) => ({ ...r })),
+      castRules: castRules.map((r) => ({ ...r })),
+    };
+    const next = existing ? templates.map((t) => (t.id === existing.id ? tpl : t)) : [tpl, ...templates];
+    setTemplates(next);
+    saveTemplates(next);
+    setAppliedTemplateId(tpl.id);
+    setAppliedTemplateName(`${tpl.name} v${tpl.version}`);
+    audit.forForm('RuleTemplates').action(`Saved rule template "${tpl.name}" v${tpl.version}.`);
+  };
+
+  const handleApplyTemplate = (tpl: RuleTemplate) => {
+    if (!session) return;
+    const matchedPk = tpl.pkColumns.filter((c) => session.headers.includes(c));
+    setPkColumns(matchedPk);
+    setDedupPolicy(tpl.dedupPolicy ?? 'none');
+    setCustomRules(tpl.customRules.map((r) => ({ ...r })));
+    setCastRules((prev) =>
+      prev.map((current) => {
+        const match = tpl.castRules.find((c) => c.column === current.column);
+        return match
+          ? { ...current, ...match, collapseWhitespace: match.collapseWhitespace ?? false, sourceType: current.sourceType }
+          : current;
+      })
+    );
+    setAppliedTemplateId(tpl.id);
+    setAppliedTemplateName(`${tpl.name} v${tpl.version}`);
+    if (matchedPk.length > 0) setPkResult(runPkCheck(session, matchedPk));
+    setRuleResults(runCustomRules(session, tpl.customRules));
+    audit.forForm('RuleTemplates').action(
+      `Applied template "${tpl.name}" v${tpl.version} to "${session.fileName}" (${matchedPk.length} PK cols matched).`
+    );
+  };
+
+  const handleDeleteTemplate = (id: string) => {
+    const target = templates.find((t) => t.id === id);
+    const next = templates.filter((t) => t.id !== id);
+    setTemplates(next);
+    saveTemplates(next);
+    if (appliedTemplateId === id) {
+      setAppliedTemplateId(null);
+      setAppliedTemplateName(undefined);
+    }
+    if (target) audit.forForm('RuleTemplates').action(`Deleted rule template "${target.name}".`);
+  };
+
+  const handleImportTemplate = (tpl: RuleTemplate) => {
+    const next = [tpl, ...templates];
+    setTemplates(next);
+    saveTemplates(next);
+    audit.forForm('RuleTemplates').action(`Imported rule template "${tpl.name}" from JSON.`);
+  };
+
+  const handleExportRustProject = async () => {
+    setExportingRust(true);
+    setRustExportNote(null);
+    try {
+      const res = await exportRustProjectZip({ config, templates });
+      setRustExportNote(`Downloaded ${res.fileName} (${res.fileCount} files). Run: cargo build --release`);
+      audit.forForm('RustExport').action(
+        `Exported runnable Rust Cargo workspace "${res.fileName}" (${res.fileCount} files, ${templates.length} template(s), current cleanquery-filescrub.toml).`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setRustExportNote(`Export failed: ${msg}`);
+      audit.forForm('RustExport').error(`Failed to export Rust project: ${msg}`, 'E-EXP-001');
+    } finally {
+      setExportingRust(false);
+    }
+  };
+
+  const openCount = (Object.values(windows) as MdiWindowState[]).filter((w) => w.isOpen).length;
+  const buttonPadX = config.uiButtonScale === 'xlarge' ? '22px' : config.uiButtonScale === 'large' ? '16px' : '12px';
+  const buttonPadY = config.uiButtonScale === 'xlarge' ? '10px' : config.uiButtonScale === 'large' ? '8px' : '5px';
+  const uiSizingVars = {
+    '--cq-font-size': `${config.uiFontSize}px`,
+    '--cq-btn-px': buttonPadX,
+    '--cq-btn-py': buttonPadY,
+  } as React.CSSProperties;
+
+  const renderFormBody = (id: FormId) => {
+    switch (id) {
+      case 'ingest':
+        return (
+          <IngestForm
+            config={config}
+            session={session}
+            progress={progress}
+            templates={templates}
+            appliedTemplateName={appliedTemplateName}
+            templateChoice={templateChoice}
+            onChangeTemplateChoice={setTemplateChoice}
+            onApplyExistingTemplate={(tpl) => {
+              handleApplyTemplate(tpl);
+              setTemplateChoice((prev) => ({ ...prev, mode: 'existing', existingTemplateId: tpl.id }));
+            }}
+            onCreateNewTemplateNow={(name, description) => {
+              handleSaveTemplate(name, description);
+              setTemplateChoice((prev) => ({
+                ...prev,
+                mode: 'existing',
+                newTemplateName: '',
+                newTemplateDescription: '',
+              }));
+            }}
+            onUpdateActiveTemplate={(tpl) => {
+              handleSaveTemplate(tpl.name, tpl.description);
+            }}
+            onDeleteTemplate={handleDeleteTemplate}
+            onImportTemplate={handleImportTemplate}
+            onSkipTemplateNow={() => {
+              setAppliedTemplateId(null);
+              setAppliedTemplateName(undefined);
+              audit.forForm('IngestEngine').action('Detached active rule template (running ad-hoc).');
+            }}
+            onSelectFiles={handleSelectFiles}
+            onGenerateTestDataset={handleGenerateTestDataset}
+            onCancelIngest={handleCancelIngest}
+            checkpoint={checkpoint}
+            onClearCheckpoint={() => {
+              clearCheckpoint();
+              setCheckpoint(null);
+              audit.forForm('IngestEngine').action('Dismissed saved resumable checkpoint.');
+            }}
+            batchMode={batchMode}
+            onToggleBatchMode={(enabled) => {
+              setBatchMode(enabled);
+              audit.forForm('IngestEngine').action(`Sequential batch queue mode set to ${enabled ? 'ON' : 'OFF (last-file-wins)'}.`);
+            }}
+            batchLog={batchLog}
+          />
+        );
+      case 'health':
+        return <HealthCheckForm session={session} />;
+      case 'summary':
+        return <FileSummaryForm session={session} />;
+      case 'pk_checks':
+        return (
+          <PkChecksForm
+            session={session}
+            pkColumns={pkColumns}
+            dedupPolicy={dedupPolicy}
+            customRules={customRules}
+            pkResult={pkResult}
+            ruleResults={ruleResults}
+            onChangePkColumns={(cols) => {
+              setPkColumns(cols);
+              syncActiveTemplate({ pkColumns: cols });
+            }}
+            onChangeDedupPolicy={(policy) => {
+              setDedupPolicy(policy);
+              syncActiveTemplate({ dedupPolicy: policy });
+              audit.forForm('PkChecks').action(`Set duplicate PK policy to "${policy}".`);
+            }}
+            onRunPkCheck={handleRunPkCheck}
+            onAddRule={(rule) => {
+              const next = [...customRules, rule];
+              setCustomRules(next);
+              syncActiveTemplate({ customRules: next });
+              audit.forForm('PkChecks').action(`Added custom rule "${rule.label}" on column "${rule.column}".`);
+            }}
+            onApplyProposedRules={(pkCandidates, rules) => {
+              const nextPk = pkCandidates.length > 0 ? pkCandidates : pkColumns;
+              const nextRules = [...customRules, ...rules];
+              if (pkCandidates.length > 0) setPkColumns(pkCandidates);
+              setCustomRules(nextRules);
+              syncActiveTemplate({ pkColumns: nextPk, customRules: nextRules });
+              audit.forForm('PkChecks').action(`Auto-proposed ${rules.length} rules and ${pkCandidates.length} PK candidate column(s).`);
+            }}
+            onToggleRule={(idToToggle) => {
+              const next = customRules.map((r) => (r.id === idToToggle ? { ...r, enabled: !r.enabled } : r));
+              setCustomRules(next);
+              syncActiveTemplate({ customRules: next });
+            }}
+            onDeleteRule={(idToDelete) => {
+              const next = customRules.filter((r) => r.id !== idToDelete);
+              setCustomRules(next);
+              syncActiveTemplate({ customRules: next });
+              audit.forForm('PkChecks').action(`Deleted custom rule ${idToDelete}.`);
+            }}
+            onRunCustomRules={handleRunCustomRules}
+          />
+        );
+      case 'schema_cast':
+        return (
+          <SchemaCastForm
+            session={session}
+            castRules={castRules}
+            strictMode={config.strictMode}
+            appliedTemplateName={appliedTemplateName}
+            onUpdateCastRule={handleUpdateCastRule}
+            onUpdateAllCastRules={handleUpdateAllCastRules}
+          />
+        );
+      case 'export':
+        return (
+          <ExportForm
+            session={session}
+            config={config}
+            castRules={castRules}
+            pkColumns={pkColumns}
+            dedupPolicy={dedupPolicy}
+            auditEvents={auditEvents}
+            appliedTemplateName={appliedTemplateName}
+            pkResult={pkResult}
+            ruleResults={ruleResults}
+          />
+        );
+      case 'report':
+        return (
+          <ReportForm
+            session={session}
+            pkResult={pkResult}
+            ruleResults={ruleResults}
+            castRules={castRules}
+            pkColumns={pkColumns}
+            dedupPolicy={dedupPolicy}
+            auditEvents={auditEvents}
+            appliedTemplateName={appliedTemplateName}
+          />
+        );
+      case 'audit':
+        return <AuditLogForm events={auditEvents} config={config} />;
+      case 'config':
+        return <ConfigForm config={config} onSaveConfig={handleSaveConfig} />;
+      case 'about_app':
+        return <AboutAppForm />;
+      case 'about_us':
+        return <AboutUsForm />;
+    }
+  };
+
+  if (appClosed) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-6">
+        <div className="w-full max-w-xl bg-white rounded-md border border-slate-200 overflow-hidden shadow-lg">
+          <img
+            src="/assets/aistudio/image_8c1f3dbe-no-metadata_ff3e983f.jpg"
+            alt="CleanQuery-FileScrub"
+            className="w-full h-36 object-cover"
+          />
+          <div className="p-6 text-center space-y-3">
+            <h1 className="text-[20px] font-bold text-slate-900">CleanQuery-FileScrub Closed</h1>
+            <p className="text-[13px] text-slate-600 leading-relaxed">
+              The run was aborted due to a column mismatch with the selected template. Shutdown has been recorded in the audit log.
+              You may safely close this browser tab or reopen CleanQuery-FileScrub below.
+            </p>
+            <div className="pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setAppClosed(false);
+                  audit.forForm('AppLifecycle').info('APP_BOOT: User reopened CleanQuery-FileScrub session.');
+                }}
+                className="px-5 py-2 bg-[#047857] hover:bg-[#065f46] text-white text-[13px] font-medium rounded-md transition-colors"
+              >
+                Reopen CleanQuery-FileScrub
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className={topView === 'workbench' ? 'h-screen overflow-hidden flex flex-col bg-slate-50 text-slate-900' : 'min-h-screen flex flex-col bg-slate-50 text-slate-900'}>
+      {/* Template Column Mismatch Modal */}
+      {pendingMismatch && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-950/55 flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-md shadow-xl overflow-hidden">
+            <div className="px-5 py-4 bg-amber-50 border-b border-amber-200 flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                <h2 className="text-[15px] font-semibold text-slate-900">
+                  Template Column Mismatch Detected
+                </h2>
+                <p className="text-[12.5px] text-amber-950 mt-0.5">
+                  The columns in <strong>{pendingMismatch.session.fileName}</strong> do not match template{' '}
+                  <strong>{pendingMismatch.template.name} v{pendingMismatch.template.version}</strong>.
+                </p>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-4 text-[13px]">
+              {pendingMismatch.missingFromFile.length > 0 && (
+                <div>
+                  <div className="text-[12px] font-semibold text-red-700 mb-1">
+                    Missing from ingested file ({pendingMismatch.missingFromFile.length})
+                  </div>
+                  <div className="p-2.5 bg-red-50 border border-red-200 rounded font-mono text-[11.5px] text-red-900 break-words">
+                    {pendingMismatch.missingFromFile.join(', ')}
+                  </div>
+                </div>
+              )}
+
+              {pendingMismatch.extraInFile.length > 0 && (
+                <div>
+                  <div className="text-[12px] font-semibold text-[#047857] mb-1">
+                    New / unexpected columns in file ({pendingMismatch.extraInFile.length})
+                  </div>
+                  <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded font-mono text-[11.5px] text-emerald-950 break-words">
+                    {pendingMismatch.extraInFile.join(', ')}
+                  </div>
+                </div>
+              )}
+
+              <p className="text-[12.5px] text-slate-600 leading-relaxed">
+                Choose <strong>Continue &amp; Overwrite Template</strong> to update{' '}
+                <span className="font-medium text-slate-900">{pendingMismatch.template.name}</span> to v
+                {pendingMismatch.template.version + 1} with this file&rsquo;s columns, or{' '}
+                <strong>Abort &amp; Close App</strong> to stop and exit CleanQuery-FileScrub.
+              </p>
+
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={handleAbortMismatchAndClose}
+                  className="px-4 py-2 bg-red-700 hover:bg-red-800 text-white text-[12.5px] font-medium rounded-md transition-colors"
+                >
+                  Abort &amp; Close App
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmOverwriteTemplate}
+                  className="px-4 py-2 bg-[#047857] hover:bg-[#065f46] text-white text-[12.5px] font-medium rounded-md transition-colors"
+                >
+                  Continue &amp; Overwrite Template
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Top MDI Menu Bar — replaces left sidebar completely (no Window menu, no user branding upload) */}
+      <TopMdiMenuBar
+        topView={topView}
+        auditCount={auditEvents.length}
+        logoUrl="/assets/aistudio/CleanQuery-no-metadata_90e8bca9.png"
+        exportingRust={exportingRust}
+        onSelectTopView={setTopView}
+        onOpenForm={(id) => openForm(id)}
+        onExportRustProject={() => void handleExportRustProject()}
+      />
+
+      {/* Main Content */}
+      {topView === 'workbench' ? (
+        <main className="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden">
+          {/* Compact Emerald Status / Action Strip */}
+          <div className="h-9 px-4 bg-white border-b border-emerald-200 flex items-center justify-between gap-4 text-[12px] shrink-0">
+            <div className="flex items-center gap-2 min-w-0 truncate text-slate-600">
+              <FileCheck2 className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
+              {session ? (
+                <span className="truncate font-mono text-slate-900 tabular-nums">
+                  {session.fileName}
+                  <span className="text-slate-400 font-sans">
+                    {' '}· {formatBytes(session.fileSizeBytes)} ·{' '}
+                    {session.isTextParsed ? `${session.totalRows.toLocaleString()} rows × ${session.totalColumns} cols` : 'Binary container'}
+                  </span>
+                </span>
+              ) : (
+                <span className="text-slate-500 truncate">
+                  No active file loaded — select a Rule Template option in Ingest &amp; Queue, then open a file
+                </span>
+              )}
+              {rustExportNote && (
+                <span className="hidden lg:inline text-[11px] font-medium text-[#047857] bg-emerald-50 border border-[#10B981]/50 rounded px-2 py-0.5 truncate">
+                  {rustExportNote}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={exportingRust}
+                onClick={() => void handleExportRustProject()}
+                className="inline-flex items-center gap-1 px-3 py-1 text-[12px] font-semibold text-white bg-[#047857] hover:bg-[#10B981] border border-[#065f46] rounded transition-colors disabled:opacity-50 whitespace-nowrap"
+              >
+                {exportingRust ? 'Packaging ZIP...' : 'Export Rust ZIP'}
+              </button>
+            </div>
+          </div>
+
+          {/* Branded Parent MDI Canvas — active child form always opens maximized inside */}
+          <div
+            style={uiSizingVars}
+            className="relative flex-1 overflow-hidden bg-[#06241d]"
+          >
+            <img
+              src={MDI_BG_URL}
+              alt=""
+              aria-hidden="true"
+              className="absolute inset-0 w-full h-full object-cover pointer-events-none select-none"
+            />
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 bg-[#04221a]/25 pointer-events-none"
+            />
+
+            {openCount === 0 ? (
+              <div className="relative z-10 h-full flex flex-col items-center justify-end pb-12 px-8 text-center">
+                <div className="bg-[#04221a]/85 border border-[#10B981] rounded-md px-5 py-3 shadow-lg">
+                  <span className="text-[14px] text-white font-medium">
+                    No form is open. Select a form from the top MDI menus (File, Validation, Output, Governance, About).
+                  </span>
+                </div>
+              </div>
+            ) : (
+              (Object.values(windows) as MdiWindowState[]).map((win) => (
+                <MdiWindow
+                  key={win.id}
+                  win={win}
+                  session={session}
+                  onClose={closeWindow}
+                >
+                  {renderFormBody(win.id)}
+                </MdiWindow>
+              ))
+            )}
+          </div>
+
+          {/* Bottom Status Bar */}
+          <footer className="h-7 px-4 bg-white border-t border-emerald-200 flex items-center justify-between text-[11.5px] text-slate-600 shrink-0">
+            <div className="flex items-center gap-3">
+              <span className="font-semibold text-[#047857]">CleanQuery-FileScrub</span>
+              <span className="text-slate-300">|</span>
+              <span>RAM Cap: {config.maxRamMb} MB</span>
+              <span className="text-slate-300">|</span>
+              <span>Template: {appliedTemplateName ?? 'None'}</span>
+              <span className="text-slate-300">|</span>
+              <span>Audit Events: {auditEvents.length}</span>
+              <span className="text-slate-300 hidden md:inline">|</span>
+              <span className="hidden md:inline font-mono">
+                Font: {config.uiFontSize}px · Buttons: {config.uiButtonScale}
+              </span>
+            </div>
+            <span className="hidden sm:inline text-[#065f46] font-medium">
+              MDI Workspace · Maximized · Menu-Only Nav
+            </span>
+          </footer>
+        </main>
+      ) : (
+        <main className="flex-1 overflow-y-auto bg-slate-50">
+          {topView === 'architecture' && (
+            <ArchitectureView
+              onExportRustProject={() => void handleExportRustProject()}
+              exportingRust={exportingRust}
+              exportNote={rustExportNote}
+            />
+          )}
+          {topView === 'formats' && <FormatsView />}
+          {topView === 'stack' && <StackAndRisksView />}
+        </main>
+      )}
+    </div>
+  );
+}
