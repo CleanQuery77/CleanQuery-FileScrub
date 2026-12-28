@@ -8,6 +8,7 @@ export const DEFAULT_CONFIG: EngineConfig = {
   workerThreads: 4,
   yieldMs: 24,
   auditDir: './logs/audit',
+  templatesDir: './templates',
   auditFormat: 'readable',
   auditRotationMb: 50,
   auditRetentionDays: 90,
@@ -45,6 +46,9 @@ export function validateConfig(cfg: EngineConfig): ConfigValidationIssue[] {
   }
   if (!cfg.auditDir.trim()) {
     issues.push({ field: 'auditDir', message: 'Audit directory path is required.' });
+  }
+  if (!cfg.templatesDir || !cfg.templatesDir.trim()) {
+    issues.push({ field: 'templatesDir', message: 'Templates directory path is required.' });
   }
   if (!cfg.spillDir.trim()) {
     issues.push({ field: 'spillDir', message: 'Spill-to-disk directory path is required.' });

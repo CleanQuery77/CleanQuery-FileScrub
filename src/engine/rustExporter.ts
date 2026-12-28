@@ -24,6 +24,7 @@ max_file_size_mb = ${cfg.maxFileSizeMb}
 worker_threads = ${cfg.workerThreads}
 yield_ms = ${cfg.yieldMs}
 audit_dir = ${JSON.stringify(cfg.auditDir)}
+templates_dir = ${JSON.stringify(cfg.templatesDir || './templates')}
 audit_format = ${JSON.stringify(cfg.auditFormat)}
 audit_rotation_mb = ${cfg.auditRotationMb}
 audit_retention_days = ${cfg.auditRetentionDays}
@@ -126,10 +127,12 @@ function toRustTemplateJson(tpl: RuleTemplate): string {
       })),
     castRules: tpl.castRules.map((c) => ({
       column: c.column,
+      renameTo: c.renameTo || '',
       sourceType: c.sourceType,
       targetType: c.targetType,
       enabled: c.enabled,
       onFailure: mappedFailure(c.onFailure),
+      fillBlanks: Boolean(c.fillBlanks),
       defaultValue: c.defaultValue,
       allowLossy: c.allowLossy,
       lossyReason: c.lossyReason,

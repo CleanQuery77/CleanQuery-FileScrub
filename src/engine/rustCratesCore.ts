@@ -44,7 +44,7 @@ quick-xml = "0.37"
 regex = "1"
 rfd = "0.15"
 rusqlite = { version = "0.32", features = ["bundled"] }
-rust_xlsxwriter = "0.79"
+rust_xlsxwriter = { version = "0.79", features = ["constant_memory"] }
 ruzstd = { version = "0.7", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -386,11 +386,15 @@ fn default_true() -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct TypeCastRule {
     pub column: String,
+    #[serde(default)]
+    pub rename_to: String,
     pub source_type: DataType,
     pub target_type: DataType,
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub on_failure: OnCastFailure,
+    #[serde(default)]
+    pub fill_blanks: bool,
     #[serde(default)]
     pub default_value: String,
     #[serde(default = "default_true")]
@@ -440,10 +444,12 @@ impl TypeCastRule {
     pub fn default_for(column: String, source_type: DataType) -> Self {
         Self {
             column,
+            rename_to: String::new(),
             source_type,
             target_type: source_type,
             enabled: true,
             on_failure: OnCastFailure::CoerceNull,
+            fill_blanks: false,
             default_value: String::new(),
             allow_lossy: true,
             lossy_reason: String::new(),
@@ -546,6 +552,10 @@ fn default_ui_button_scale() -> f32 {
     1.25
 }
 
+fn default_templates_dir() -> String {
+    "./templates".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeConfig {
     pub max_ram_mb: u64,
@@ -553,6 +563,8 @@ pub struct RuntimeConfig {
     pub worker_threads: usize,
     pub yield_ms: u64,
     pub audit_dir: String,
+    #[serde(default = "default_templates_dir")]
+    pub templates_dir: String,
     pub audit_format: AuditFormat,
     pub audit_rotation_mb: u64,
     pub audit_retention_days: u64,
@@ -579,6 +591,7 @@ impl Default for RuntimeConfig {
             worker_threads: 4,
             yield_ms: 8,
             audit_dir: "./logs".to_string(),
+            templates_dir: "./templates".to_string(),
             audit_format: AuditFormat::Ndjson,
             audit_rotation_mb: 50,
             audit_retention_days: 90,
@@ -695,6 +708,12 @@ impl RuntimeConfig {
             issues.push(ConfigIssue {
                 field: "quarantine_dir".to_string(),
                 message: "Quarantine directory cannot be empty.".to_string(),
+            });
+        }
+        if self.templates_dir.trim().is_empty() {
+            issues.push(ConfigIssue {
+                field: "templates_dir".to_string(),
+                message: "Templates directory cannot be empty.".to_string(),
             });
         }
         issues
@@ -1167,7 +1186,8 @@ pub fn read_parquet_bytes(bytes: &[u8]) -> Result<(Vec<String>, Vec<Vec<String>>
     res
 }
 `,
-    'crates/cleanquery-formats/src/lib.rs': `#[cfg(feature = "arrow-io")]
+    'crates/cleanquery-formats/src/lib.rs': `#![allow(unused_imports, unused_variables, dead_code)]
+#[cfg(feature = "arrow-io")]
 pub mod arrow_io;
 #[cfg(feature = "avro-io")]
 pub mod avro_io;
@@ -1192,11 +1212,15 @@ use flate2::read::MultiGzDecoder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FormatInfo {
@@ -1253,20 +1277,49 @@ pub struct LoadedDataset {
     pub health_checks: Vec<HealthCheckItem>,
 }
 
-pub fn sha256_file(path: &Path) -> Result<String, CleanQueryError> {
+#[derive(Debug, Clone)]
+pub struct IngestProgressUpdate {
+    pub stage: String,
+    pub detail: String,
+    pub percent: f32,
+    pub bytes_read: u64,
+    pub total_bytes: u64,
+    pub rows_parsed: usize,
+    pub elapsed_ms: u64,
+}
+
+pub fn sha256_file_with_progress<F>(
+    path: &Path,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> Result<String, CleanQueryError>
+where
+    F: FnMut(u64, u64),
+{
     if path.is_dir() {
         let mut hasher = Sha256::new();
         hasher.update(path.to_string_lossy().as_bytes());
         return Ok(hex::encode(hasher.finalize()));
     }
+    let meta_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let file = File::open(path).map_err(|source| CleanQueryError::Io {
         context: format!("hashing {}", path.display()),
         source,
     })?;
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut bytes_read = 0u64;
+    let mut last_emit = 0u64;
     loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(CleanQueryError::domain(
+                ErrorCode::IngestReadFailed,
+                "IngestEngine",
+                "Ingestion cancelled by operator.".to_string(),
+                false,
+            ));
+        }
         let n = reader.read(&mut buf).map_err(|source| CleanQueryError::Io {
             context: format!("reading bytes for SHA-256 {}", path.display()),
             source,
@@ -1275,8 +1328,18 @@ pub fn sha256_file(path: &Path) -> Result<String, CleanQueryError> {
             break;
         }
         hasher.update(&buf[..n]);
+        bytes_read += n as u64;
+        if bytes_read.saturating_sub(last_emit) >= 4 * 1024 * 1024 || bytes_read == meta_len {
+            last_emit = bytes_read;
+            on_progress(bytes_read, meta_len);
+        }
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, CleanQueryError> {
+    let cancel = AtomicBool::new(false);
+    sha256_file_with_progress(path, &cancel, |_, _| {})
 }
 
 pub fn sniff_file_format(path: &Path) -> Result<FormatInfo, CleanQueryError> {
@@ -1708,12 +1771,426 @@ fn decode_inner_bytes(
     }
 }
 
-pub fn load_dataset(path: &Path) -> Result<LoadedDataset, CleanQueryError> {
+#[derive(Default)]
+struct StreamCsvState {
+    bytes_read: u64,
+    in_quotes: bool,
+    just_closed: bool,
+    at_field_start: bool,
+    quote_open_row: usize,
+    current_row: usize,
+    pending_cr: bool,
+    prev_quote_in_quotes: bool,
+}
+
+struct StreamingCsvIntegrityReader<'a, R: Read> {
+    inner: R,
+    delim: u8,
+    state: Rc<RefCell<StreamCsvState>>,
+    cancel_flag: &'a AtomicBool,
+}
+
+impl<'a, R: Read> Read for StreamingCsvIntegrityReader<'a, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel_flag.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "Ingestion cancelled by operator.",
+            ));
+        }
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let mut st = self.state.borrow_mut();
+        st.bytes_read += n as u64;
+        for &b in &buf[..n] {
+            if b == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "E-ING-007: Unexpected binary NUL byte detected in delimited text file. File cannot be ingested.",
+                ));
+            }
+            if st.in_quotes {
+                if st.prev_quote_in_quotes {
+                    st.prev_quote_in_quotes = false;
+                    if b == b'"' {
+                        continue;
+                    }
+                    st.in_quotes = false;
+                    st.just_closed = true;
+                } else if b == b'"' {
+                    st.prev_quote_in_quotes = true;
+                    continue;
+                } else {
+                    if b == b'\\n' {
+                        st.current_row += 1;
+                    }
+                    continue;
+                }
+            }
+
+            if st.just_closed {
+                if b == self.delim {
+                    st.just_closed = false;
+                    st.at_field_start = true;
+                    continue;
+                }
+                if b == b'\\r' || b == b'\\n' {
+                    if !(b == b'\\n' && st.pending_cr) {
+                        st.current_row += 1;
+                    }
+                    st.pending_cr = b == b'\\r';
+                    st.just_closed = false;
+                    st.at_field_start = true;
+                    continue;
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "E-ING-006: Unbalanced or malformed quotation mark at row {} (unexpected byte after closing quote). File cannot be ingested.",
+                        st.current_row
+                    ),
+                ));
+            }
+
+            if st.pending_cr && b != b'\\n' {
+                st.pending_cr = false;
+            }
+            if b == b'"' {
+                if st.at_field_start {
+                    st.in_quotes = true;
+                    st.quote_open_row = st.current_row;
+                    st.at_field_start = false;
+                } else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "E-ING-006: Unbalanced quotation mark inside unquoted field at row {}. File cannot be ingested.",
+                            st.current_row
+                        ),
+                    ));
+                }
+            } else if b == self.delim {
+                st.at_field_start = true;
+            } else if b == b'\\r' {
+                st.pending_cr = true;
+                st.at_field_start = true;
+                st.current_row += 1;
+            } else if b == b'\\n' {
+                if !st.pending_cr {
+                    st.current_row += 1;
+                }
+                st.pending_cr = false;
+                st.at_field_start = true;
+            } else {
+                st.at_field_start = false;
+            }
+        }
+        Ok(n)
+    }
+}
+
+fn stream_read_delimited_file_with_progress<F>(
+    path: &Path,
+    format_hint: &str,
+    total_bytes: u64,
+    start: Instant,
+    cancel_flag: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<(String, bool, String, Vec<String>, Vec<Vec<String>>, usize), CleanQueryError>
+where
+    F: FnMut(IngestProgressUpdate),
+{
+    let mut f = File::open(path).map_err(|source| CleanQueryError::Io {
+        context: format!("opening delimited file {}", path.display()),
+        source,
+    })?;
+    let mut head_buf = vec![0u8; 64 * 1024];
+    let head_n = f.read(&mut head_buf).map_err(|source| CleanQueryError::Io {
+        context: format!("sampling header of {}", path.display()),
+        source,
+    })?;
+    let head_slice = &head_buf[..head_n];
+    let has_bom = head_slice.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let head_clean = if has_bom && head_slice.len() >= 3 {
+        &head_slice[3..]
+    } else {
+        head_slice
+    };
+    let head_text = String::from_utf8_lossy(head_clean);
+    let line_ending = detect_line_ending(&head_text).to_string();
+    let delim_byte = match format_hint {
+        "tsv" => b'\\t',
+        "psv" => b'|',
+        _ => detect_delimiter(&head_text),
+    };
+    let delim_label = match delim_byte {
+        b'\\t' => "TAB",
+        b'|' => "|",
+        b';' => ";",
+        _ => ",",
+    }
+    .to_string();
+
+    f.seek(SeekFrom::Start(if has_bom { 3 } else { 0 })).map_err(|source| CleanQueryError::Io {
+        context: format!("seeking {}", path.display()),
+        source,
+    })?;
+
+    let state = Rc::new(RefCell::new(StreamCsvState {
+        bytes_read: if has_bom { 3 } else { 0 },
+        in_quotes: false,
+        just_closed: false,
+        at_field_start: true,
+        quote_open_row: 1,
+        current_row: 1,
+        pending_cr: false,
+        prev_quote_in_quotes: false,
+    }));
+    let stream_reader = StreamingCsvIntegrityReader {
+        inner: BufReader::with_capacity(1024 * 1024, f),
+        delim: delim_byte,
+        state: state.clone(),
+        cancel_flag,
+    };
+
+    let mut rdr = csv::ReaderBuilder::new()
+        .delimiter(delim_byte)
+        .flexible(false)
+        .has_headers(true)
+        .from_reader(stream_reader);
+
+    let headers: Vec<String> = rdr
+        .headers()
+        .map_err(|e| CleanQueryError::domain(ErrorCode::IngestReadFailed, "CsvReader", format!("E-ING-004: Header parse failed: {e}"), false))?
+        .iter()
+        .map(|s| s.trim().to_string())
+        .collect();
+
+    if headers.is_empty() || headers.iter().all(|h| h.is_empty()) {
+        return Err(CleanQueryError::domain(
+            ErrorCode::IngestReadFailed,
+            "CsvReader",
+            "E-ING-004: Delimited header row is empty. File cannot be ingested.".to_string(),
+            false,
+        ));
+    }
+
+    let mut rows = Vec::new();
+    for (idx, rec) in rdr.records().enumerate() {
+        let record = rec.map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("E-ING-") || msg.contains("cancelled") {
+                CleanQueryError::domain(ErrorCode::IngestReadFailed, "CsvIntegrity", msg, false)
+            } else {
+                CleanQueryError::domain(
+                    ErrorCode::IngestReadFailed,
+                    "CsvReader",
+                    format!("E-ING-005: Structural integrity error at data row {}: {e}. File cannot be ingested.", idx + 2),
+                    false,
+                )
+            }
+        })?;
+        let row: Vec<String> = record.iter().map(|s| s.to_string()).collect();
+        if row.len() != headers.len() {
+            return Err(CleanQueryError::domain(
+                ErrorCode::IngestReadFailed,
+                "CsvReader",
+                format!(
+                    "E-ING-005: Row {} has {} field(s), expected {} to match header column count. File cannot be ingested.",
+                    idx + 2,
+                    row.len(),
+                    headers.len()
+                ),
+                false,
+            ));
+        }
+        rows.push(row);
+        if (idx + 1) % 15_000 == 0 {
+            let b_read = state.borrow().bytes_read.min(total_bytes);
+            let frac = 0.25 + (b_read as f32 / total_bytes.max(1) as f32) * 0.57;
+            on_progress(IngestProgressUpdate {
+                stage: "Stage 2/4 - Streaming Delimited Rows".to_string(),
+                detail: format!(
+                    "Parsed {} rows ({:.1} / {:.1} MB)...",
+                    rows.len(),
+                    b_read as f64 / (1024.0 * 1024.0),
+                    total_bytes as f64 / (1024.0 * 1024.0)
+                ),
+                percent: frac.min(0.82),
+                bytes_read: b_read,
+                total_bytes,
+                rows_parsed: rows.len(),
+                elapsed_ms: start.elapsed().as_millis().max(1) as u64,
+            });
+        }
+    }
+
+    let final_st = state.borrow();
+    if final_st.in_quotes && !final_st.prev_quote_in_quotes {
+        return Err(CleanQueryError::domain(
+            ErrorCode::IngestReadFailed,
+            "CsvIntegrity",
+            format!(
+                "E-ING-006: Unbalanced/unclosed quotation mark starting at row {}. File integrity check failed — cannot be ingested.",
+                final_st.quote_open_row
+            ),
+            false,
+        ));
+    }
+
+    Ok((delim_label, has_bom, line_ending, headers, rows, 0))
+}
+
+fn stream_read_jsonl_file_with_progress<F>(
+    path: &Path,
+    total_bytes: u64,
+    start: Instant,
+    cancel_flag: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<(bool, String, Vec<String>, Vec<Vec<String>>, usize), CleanQueryError>
+where
+    F: FnMut(IngestProgressUpdate),
+{
+    let file = File::open(path).map_err(|source| CleanQueryError::Io {
+        context: format!("opening JSONL {}", path.display()),
+        source,
+    })?;
+    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+    let mut headers: Vec<String> = Vec::new();
+    let mut col_idx: HashMap<String, usize> = HashMap::new();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut bytes_read = 0u64;
+    let mut has_bom = false;
+    let mut line_buf = String::new();
+    let mut line_no = 0usize;
+    let mut eol = "LF".to_string();
+
+    loop {
+        if line_no % 5_000 == 0 && cancel_flag.load(Ordering::Relaxed) {
+            return Err(CleanQueryError::domain(
+                ErrorCode::IngestReadFailed,
+                "JsonlReader",
+                "Ingestion cancelled by operator.".to_string(),
+                false,
+            ));
+        }
+        line_buf.clear();
+        let n = reader.read_line(&mut line_buf).map_err(|source| CleanQueryError::Io {
+            context: format!("reading JSONL line {}", line_no + 1),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        bytes_read += n as u64;
+        line_no += 1;
+        if line_no == 1 && line_buf.ends_with("\\r\\n") {
+            eol = "CRLF".to_string();
+        }
+        if line_buf.contains('\\0') {
+            return Err(CleanQueryError::domain(
+                ErrorCode::IngestReadFailed,
+                "JsonlReader",
+                "E-ING-007: Unexpected binary NUL byte detected in JSONL file.".to_string(),
+                false,
+            ));
+        }
+        let mut s = line_buf.as_str();
+        if line_no == 1 && s.starts_with('\\u{feff}') {
+            has_bom = true;
+            s = &s['\\u{feff}'.len_utf8()..];
+        }
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(serde_json::Value::Object(map)) => {
+                for k in map.keys() {
+                    if !col_idx.contains_key(k) {
+                        let idx = headers.len();
+                        col_idx.insert(k.clone(), idx);
+                        headers.push(k.clone());
+                    }
+                }
+                let mut row = vec![String::new(); headers.len()];
+                for (k, v) in map {
+                    if let Some(&idx) = col_idx.get(&k) {
+                        row[idx] = match v {
+                            serde_json::Value::Null => String::new(),
+                            serde_json::Value::String(st) => st,
+                            other => other.to_string(),
+                        };
+                    }
+                }
+                rows.push(row);
+            }
+            Ok(_) => {
+                return Err(CleanQueryError::domain(
+                    ErrorCode::IngestReadFailed,
+                    "JsonlReader",
+                    format!("E-ING-006: JSONL line {line_no} is not a JSON object. File cannot be ingested."),
+                    false,
+                ));
+            }
+            Err(e) => {
+                return Err(CleanQueryError::domain(
+                    ErrorCode::IngestReadFailed,
+                    "JsonlReader",
+                    format!("E-ING-006: Invalid or truncated JSONL at line {line_no}: {e}. File cannot be ingested."),
+                    false,
+                ));
+            }
+        }
+        if rows.len() % 15_000 == 0 {
+            let b_clamped = bytes_read.min(total_bytes);
+            let frac = 0.25 + (b_clamped as f32 / total_bytes.max(1) as f32) * 0.57;
+            on_progress(IngestProgressUpdate {
+                stage: "Stage 2/4 - Streaming JSONL Records".to_string(),
+                detail: format!("Parsed {} records ({:.1} / {:.1} MB)...", rows.len(), b_clamped as f64 / (1024.0 * 1024.0), total_bytes as f64 / (1024.0 * 1024.0)),
+                percent: frac.min(0.82),
+                bytes_read: b_clamped,
+                total_bytes,
+                rows_parsed: rows.len(),
+                elapsed_ms: start.elapsed().as_millis().max(1) as u64,
+            });
+        }
+    }
+
+    if rows.is_empty() {
+        return Err(CleanQueryError::domain(
+            ErrorCode::IngestReadFailed,
+            "JsonlReader",
+            "E-ING-004: JSONL file contains zero records.".to_string(),
+            false,
+        ));
+    }
+    let width = headers.len();
+    for r in &mut rows {
+        if r.len() < width {
+            r.resize(width, String::new());
+        }
+    }
+    Ok((has_bom, eol, headers, rows, 0))
+}
+
+pub fn load_dataset_with_progress<F>(
+    path: &Path,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> Result<LoadedDataset, CleanQueryError>
+where
+    F: FnMut(IngestProgressUpdate),
+{
+    let start = Instant::now();
     let meta = std::fs::metadata(path).map_err(|source| CleanQueryError::Io {
         context: format!("stating {}", path.display()),
         source,
     })?;
-    if !path.is_dir() && meta.len() == 0 {
+    let total_bytes = meta.len();
+    if !path.is_dir() && total_bytes == 0 {
         return Err(CleanQueryError::domain(
             ErrorCode::IngestReadFailed,
             "IntegrityCheck",
@@ -1726,164 +2203,263 @@ pub fn load_dataset(path: &Path) -> Result<LoadedDataset, CleanQueryError> {
         .and_then(|s| s.to_str())
         .unwrap_or("unknown")
         .to_string();
-    let sha256 = sha256_file(path)?;
-    let format = sniff_file_format(path)?;
 
-    match format.id.as_str() {
+    on_progress(IngestProgressUpdate {
+        stage: "Stage 1/4 - Hashing Source Integrity (SHA-256)".to_string(),
+        detail: format!("Scanning {file_name} ({:.1} MB)...", total_bytes as f64 / (1024.0 * 1024.0)),
+        percent: 0.02,
+        bytes_read: 0,
+        total_bytes,
+        rows_parsed: 0,
+        elapsed_ms: 1,
+    });
+
+    let sha256 = sha256_file_with_progress(path, cancel_flag, |b_read, t_bytes| {
+        let frac = (b_read as f32 / t_bytes.max(1) as f32) * 0.23;
+        on_progress(IngestProgressUpdate {
+            stage: "Stage 1/4 - Hashing Source Integrity (SHA-256)".to_string(),
+            detail: format!("Hashed {:.1} / {:.1} MB...", b_read as f64 / (1024.0 * 1024.0), t_bytes as f64 / (1024.0 * 1024.0)),
+            percent: (0.02 + frac).min(0.25),
+            bytes_read: b_read,
+            total_bytes: t_bytes,
+            rows_parsed: 0,
+            elapsed_ms: start.elapsed().as_millis().max(1) as u64,
+        });
+    })?;
+
+    let format = sniff_file_format(path)?;
+    on_progress(IngestProgressUpdate {
+        stage: format!("Stage 2/4 - Reading {} ({})", format.label, format.rust_crate),
+        detail: format!("Streaming records from {file_name}..."),
+        percent: 0.26,
+        bytes_read: total_bytes,
+        total_bytes,
+        rows_parsed: 0,
+        elapsed_ms: start.elapsed().as_millis().max(1) as u64,
+    });
+
+    let (delimiter, has_bom, line_ending, headers, rows, ragged) = match format.id.as_str() {
         "parquet" => {
             #[cfg(feature = "parquet-io")]
             {
-                let (headers, rows, _) = parquet_io::read_parquet_table(path)?;
-                return build_dataset(file_name, meta.len(), sha256, format, "Columnar".to_string(), false, "Binary/NA", headers, rows, 0);
+                let (h, r, _) = parquet_io::read_parquet_table(path)?;
+                ("Columnar".to_string(), false, "Binary/NA".to_string(), h, r, 0)
             }
             #[cfg(not(feature = "parquet-io"))]
             {
-                return Ok(unparsed_dataset(file_name, meta.len(), sha256, format, "Rebuild with --features parquet-io for row decoding."));
+                return Ok(unparsed_dataset(file_name, total_bytes, sha256, format, "Rebuild with --features parquet-io for row decoding."));
             }
         }
         "excel" => {
             #[cfg(feature = "excel-io")]
             {
-                let (headers, rows, _) = excel_io::read_excel_table(path)?;
-                return build_dataset(file_name, meta.len(), sha256, format, "Workbook".to_string(), false, "Binary/NA", headers, rows, 0);
+                let (h, r, _) = excel_io::read_excel_table(path)?;
+                ("Workbook".to_string(), false, "Binary/NA".to_string(), h, r, 0)
             }
             #[cfg(not(feature = "excel-io"))]
             {
-                return Ok(unparsed_dataset(file_name, meta.len(), sha256, format, "Rebuild with --features excel-io to read Excel files."));
+                return Ok(unparsed_dataset(file_name, total_bytes, sha256, format, "Rebuild with --features excel-io to read Excel files."));
             }
         }
         "avro" => {
             #[cfg(feature = "avro-io")]
             {
-                let (headers, rows, _) = avro_io::read_avro_table(path)?;
-                return build_dataset(file_name, meta.len(), sha256, format, "Avro".to_string(), false, "Binary/NA", headers, rows, 0);
+                let (h, r, _) = avro_io::read_avro_table(path)?;
+                ("Avro".to_string(), false, "Binary/NA".to_string(), h, r, 0)
             }
             #[cfg(not(feature = "avro-io"))]
             {
-                return Ok(unparsed_dataset(file_name, meta.len(), sha256, format, "Rebuild with --features avro-io to read Avro files."));
+                return Ok(unparsed_dataset(file_name, total_bytes, sha256, format, "Rebuild with --features avro-io to read Avro files."));
             }
         }
         "arrow" => {
             #[cfg(feature = "arrow-io")]
             {
-                let (headers, rows, _) = arrow_io::read_arrow_ipc_table(path)?;
-                return build_dataset(file_name, meta.len(), sha256, format, "Arrow IPC".to_string(), false, "Binary/NA", headers, rows, 0);
+                let (h, r, _) = arrow_io::read_arrow_ipc_table(path)?;
+                ("Arrow IPC".to_string(), false, "Binary/NA".to_string(), h, r, 0)
             }
             #[cfg(not(feature = "arrow-io"))]
             {
-                return Ok(unparsed_dataset(file_name, meta.len(), sha256, format, "Rebuild with --features arrow-io to read Arrow/Feather files."));
+                return Ok(unparsed_dataset(file_name, total_bytes, sha256, format, "Rebuild with --features arrow-io to read Arrow/Feather files."));
             }
         }
         "orc" => {
             #[cfg(feature = "orc-io")]
             {
-                let (headers, rows, _) = orc_io::read_orc_table(path)?;
-                return build_dataset(file_name, meta.len(), sha256, format, "ORC".to_string(), false, "Binary/NA", headers, rows, 0);
+                let (h, r, _) = orc_io::read_orc_table(path)?;
+                ("ORC".to_string(), false, "Binary/NA".to_string(), h, r, 0)
             }
             #[cfg(not(feature = "orc-io"))]
             {
-                return Ok(unparsed_dataset(file_name, meta.len(), sha256, format, "Rebuild with --features orc-io to read ORC files."));
+                return Ok(unparsed_dataset(file_name, total_bytes, sha256, format, "Rebuild with --features orc-io to read ORC files."));
             }
         }
         "sqlite" => {
             #[cfg(feature = "sqlite-io")]
             {
-                let (headers, rows, _, table_name) = sqlite_io::read_sqlite_table(path)?;
-                return build_dataset(file_name, meta.len(), sha256, format, format!("SQLite:{table_name}"), false, "Binary/NA", headers, rows, 0);
+                let (h, r, _, table_name) = sqlite_io::read_sqlite_table(path)?;
+                (format!("SQLite:{table_name}"), false, "Binary/NA".to_string(), h, r, 0)
             }
             #[cfg(not(feature = "sqlite-io"))]
             {
-                return Ok(unparsed_dataset(file_name, meta.len(), sha256, format, "Rebuild with --features sqlite-io to read SQLite databases."));
+                return Ok(unparsed_dataset(file_name, total_bytes, sha256, format, "Rebuild with --features sqlite-io to read SQLite databases."));
             }
         }
         "delta" => {
             #[cfg(feature = "parquet-io")]
             {
                 let files = structured_io::collect_delta_parquet_files(path)?;
+                let part_cnt = files.len().max(1);
                 let mut headers = Vec::new();
                 let mut rows = Vec::new();
-                for f in files {
+                for (fi, f) in files.into_iter().enumerate() {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return Err(CleanQueryError::domain(ErrorCode::IngestReadFailed, "DeltaReader", "Ingestion cancelled by operator.".to_string(), false));
+                    }
                     let (h, mut r, _) = parquet_io::read_parquet_table(&f)?;
                     if headers.is_empty() {
                         headers = h;
                     }
                     rows.append(&mut r);
+                    on_progress(IngestProgressUpdate {
+                        stage: "Stage 2/4 - Reading Delta Lake Parquet Parts".to_string(),
+                        detail: format!("Loaded part {}/{} ({} rows)...", fi + 1, part_cnt, rows.len()),
+                        percent: 0.26 + ((fi + 1) as f32 / part_cnt as f32) * 0.56,
+                        bytes_read: total_bytes,
+                        total_bytes,
+                        rows_parsed: rows.len(),
+                        elapsed_ms: start.elapsed().as_millis().max(1) as u64,
+                    });
                 }
-                return build_dataset(file_name, meta.len(), sha256, format, "Delta Lake".to_string(), false, "Binary/NA", headers, rows, 0);
+                ("Delta Lake".to_string(), false, "Binary/NA".to_string(), headers, rows, 0)
             }
             #[cfg(not(feature = "parquet-io"))]
             {
-                return Ok(unparsed_dataset(file_name, meta.len(), sha256, format, "Rebuild with --features parquet-io to read Delta Lake tables."));
+                return Ok(unparsed_dataset(file_name, total_bytes, sha256, format, "Rebuild with --features parquet-io to read Delta Lake tables."));
             }
         }
         "iceberg" => {
             #[cfg(feature = "parquet-io")]
             {
                 let files = structured_io::collect_iceberg_parquet_files(path)?;
+                let part_cnt = files.len().max(1);
                 let mut headers = Vec::new();
                 let mut rows = Vec::new();
-                for f in files {
+                for (fi, f) in files.into_iter().enumerate() {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return Err(CleanQueryError::domain(ErrorCode::IngestReadFailed, "IcebergReader", "Ingestion cancelled by operator.".to_string(), false));
+                    }
                     let (h, mut r, _) = parquet_io::read_parquet_table(&f)?;
                     if headers.is_empty() {
                         headers = h;
                     }
                     rows.append(&mut r);
+                    on_progress(IngestProgressUpdate {
+                        stage: "Stage 2/4 - Reading Iceberg Parquet Parts".to_string(),
+                        detail: format!("Loaded part {}/{} ({} rows)...", fi + 1, part_cnt, rows.len()),
+                        percent: 0.26 + ((fi + 1) as f32 / part_cnt as f32) * 0.56,
+                        bytes_read: total_bytes,
+                        total_bytes,
+                        rows_parsed: rows.len(),
+                        elapsed_ms: start.elapsed().as_millis().max(1) as u64,
+                    });
                 }
-                return build_dataset(file_name, meta.len(), sha256, format, "Iceberg".to_string(), false, "Binary/NA", headers, rows, 0);
+                ("Iceberg".to_string(), false, "Binary/NA".to_string(), headers, rows, 0)
             }
             #[cfg(not(feature = "parquet-io"))]
             {
-                return Ok(unparsed_dataset(file_name, meta.len(), sha256, format, "Rebuild with --features parquet-io to read Iceberg tables."));
+                return Ok(unparsed_dataset(file_name, total_bytes, sha256, format, "Rebuild with --features parquet-io to read Iceberg tables."));
             }
         }
         "gzip" => {
-            let bytes = read_possibly_gzipped(path, true)?;
+            let bytes = read_possibly_gzipped_with_progress(path, true, start, cancel_flag, &mut on_progress)?;
             let inner = file_name.trim_end_matches(".gz").trim_end_matches(".GZ");
-            let (delim, bom, eol, headers, rows, ragged) = decode_inner_bytes(inner, &bytes, "GZIP")?;
-            return build_dataset(file_name, meta.len(), sha256, format, delim, bom, &eol, headers, rows, ragged);
+            decode_inner_bytes(inner, &bytes, "GZIP")?
         }
         "zstd" => {
             #[cfg(feature = "compression-io")]
             {
                 let (inner, bytes) = compression_io::decompress_zstd(path)?;
-                let (delim, bom, eol, headers, rows, ragged) = decode_inner_bytes(&inner, &bytes, "ZSTD")?;
-                return build_dataset(file_name, meta.len(), sha256, format, delim, bom, &eol, headers, rows, ragged);
+                decode_inner_bytes(&inner, &bytes, "ZSTD")?
             }
             #[cfg(not(feature = "compression-io"))]
             {
-                return Ok(unparsed_dataset(file_name, meta.len(), sha256, format, "Rebuild with --features compression-io to decompress Zstd files."));
+                return Ok(unparsed_dataset(file_name, total_bytes, sha256, format, "Rebuild with --features compression-io to decompress Zstd files."));
             }
         }
         "bz2" => {
             #[cfg(feature = "compression-io")]
             {
                 let (inner, bytes) = compression_io::decompress_bzip2(path)?;
-                let (delim, bom, eol, headers, rows, ragged) = decode_inner_bytes(&inner, &bytes, "BZ2")?;
-                return build_dataset(file_name, meta.len(), sha256, format, delim, bom, &eol, headers, rows, ragged);
+                decode_inner_bytes(&inner, &bytes, "BZ2")?
             }
             #[cfg(not(feature = "compression-io"))]
             {
-                return Ok(unparsed_dataset(file_name, meta.len(), sha256, format, "Rebuild with --features compression-io to decompress BZip2 files."));
+                return Ok(unparsed_dataset(file_name, total_bytes, sha256, format, "Rebuild with --features compression-io to decompress BZip2 files."));
             }
         }
         "zip" => {
             #[cfg(feature = "compression-io")]
             {
                 let (inner, bytes) = compression_io::extract_first_zip_entry(path)?;
-                let (delim, bom, eol, headers, rows, ragged) = decode_inner_bytes(&inner, &bytes, "ZIP")?;
-                return build_dataset(file_name, meta.len(), sha256, format, delim, bom, &eol, headers, rows, ragged);
+                decode_inner_bytes(&inner, &bytes, "ZIP")?
             }
             #[cfg(not(feature = "compression-io"))]
             {
-                return Ok(unparsed_dataset(file_name, meta.len(), sha256, format, "Rebuild with --features compression-io to extract ZIP archives."));
+                return Ok(unparsed_dataset(file_name, total_bytes, sha256, format, "Rebuild with --features compression-io to extract ZIP archives."));
             }
         }
-        _ => {
-            let raw_bytes = read_possibly_gzipped(path, false)?;
-            let (delim, bom, eol, headers, rows, ragged) = parse_text_table(format.id.as_str(), &raw_bytes)?;
-            return build_dataset(file_name, meta.len(), sha256, format, delim, bom, &eol, headers, rows, ragged);
+        "csv" | "tsv" | "psv" => {
+            stream_read_delimited_file_with_progress(
+                path,
+                format.id.as_str(),
+                total_bytes,
+                start,
+                cancel_flag,
+                &mut on_progress,
+            )?
         }
+        "jsonl" => {
+            let (bom, eol, h, r, rag) = stream_read_jsonl_file_with_progress(
+                path,
+                total_bytes,
+                start,
+                cancel_flag,
+                &mut on_progress,
+            )?;
+            ("JSONL".to_string(), bom, eol, h, r, rag)
+        }
+        _ => {
+            let raw_bytes = read_possibly_gzipped_with_progress(path, false, start, cancel_flag, &mut on_progress)?;
+            parse_text_table(format.id.as_str(), &raw_bytes)?
+        }
+    };
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(CleanQueryError::domain(
+            ErrorCode::IngestReadFailed,
+            "IngestEngine",
+            "Ingestion cancelled by operator.".to_string(),
+            false,
+        ));
     }
+
+    on_progress(IngestProgressUpdate {
+        stage: "Stage 3/4 - Profiling Columns & Running Health Checks".to_string(),
+        detail: format!("Profiling {} rows across {} columns...", rows.len(), headers.len()),
+        percent: 0.86,
+        bytes_read: total_bytes,
+        total_bytes,
+        rows_parsed: rows.len(),
+        elapsed_ms: start.elapsed().as_millis().max(1) as u64,
+    });
+
+    build_dataset(file_name, total_bytes, sha256, format, delimiter, has_bom, &line_ending, headers, rows, ragged)
+}
+
+pub fn load_dataset(path: &Path) -> Result<LoadedDataset, CleanQueryError> {
+    let cancel = AtomicBool::new(false);
+    load_dataset_with_progress(path, &cancel, |_| {})
 }
 
 fn unparsed_dataset(
@@ -1919,23 +2495,80 @@ fn unparsed_dataset(
     }
 }
 
-fn read_possibly_gzipped(path: &Path, is_gz: bool) -> Result<Vec<u8>, CleanQueryError> {
+fn read_possibly_gzipped_with_progress<F>(
+    path: &Path,
+    is_gz: bool,
+    start: Instant,
+    cancel_flag: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<Vec<u8>, CleanQueryError>
+where
+    F: FnMut(IngestProgressUpdate),
+{
+    let meta_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0).max(1);
     let f = File::open(path).map_err(|source| CleanQueryError::Io {
         context: format!("opening {}", path.display()),
         source,
     })?;
     let mut out = Vec::new();
+    let mut chunk = vec![0u8; 512 * 1024];
+    let mut last_emit = 0usize;
+
     if is_gz {
-        let mut decoder = MultiGzDecoder::new(BufReader::new(f));
-        decoder.read_to_end(&mut out).map_err(|source| CleanQueryError::Io {
-            context: format!("decompressing gzip {}", path.display()),
-            source,
-        })?;
+        let mut decoder = MultiGzDecoder::new(BufReader::with_capacity(1024 * 1024, f));
+        loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(CleanQueryError::domain(ErrorCode::IngestReadFailed, "GzipReader", "Ingestion cancelled by operator.".to_string(), false));
+            }
+            let n = decoder.read(&mut chunk).map_err(|source| CleanQueryError::Io {
+                context: format!("decompressing gzip {}", path.display()),
+                source,
+            })?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+            if out.len().saturating_sub(last_emit) >= 2 * 1024 * 1024 {
+                last_emit = out.len();
+                on_progress(IngestProgressUpdate {
+                    stage: "Stage 2/4 - Decompressing Gzip Stream".to_string(),
+                    detail: format!("Decompressed {:.1} MB...", out.len() as f64 / (1024.0 * 1024.0)),
+                    percent: (0.26 + ((out.len() as f32 / (meta_len as f32 * 4.0)).min(0.55))).min(0.81),
+                    bytes_read: (out.len() as u64).min(meta_len),
+                    total_bytes: meta_len,
+                    rows_parsed: 0,
+                    elapsed_ms: start.elapsed().as_millis().max(1) as u64,
+                });
+            }
+        }
     } else {
-        BufReader::new(f).read_to_end(&mut out).map_err(|source| CleanQueryError::Io {
-            context: format!("reading {}", path.display()),
-            source,
-        })?;
+        let mut reader = BufReader::with_capacity(1024 * 1024, f);
+        loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(CleanQueryError::domain(ErrorCode::IngestReadFailed, "TextReader", "Ingestion cancelled by operator.".to_string(), false));
+            }
+            let n = reader.read(&mut chunk).map_err(|source| CleanQueryError::Io {
+                context: format!("reading {}", path.display()),
+                source,
+            })?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+            if out.len().saturating_sub(last_emit) >= 2 * 1024 * 1024 {
+                last_emit = out.len();
+                let frac = (out.len() as f32 / meta_len as f32).min(1.0);
+                on_progress(IngestProgressUpdate {
+                    stage: "Stage 2/4 - Reading Source Text".to_string(),
+                    detail: format!("Read {:.1} / {:.1} MB...", out.len() as f64 / (1024.0 * 1024.0), meta_len as f64 / (1024.0 * 1024.0)),
+                    percent: (0.26 + frac * 0.45).min(0.75),
+                    bytes_read: (out.len() as u64).min(meta_len),
+                    total_bytes: meta_len,
+                    rows_parsed: 0,
+                    elapsed_ms: start.elapsed().as_millis().max(1) as u64,
+                });
+            }
+        }
     }
     Ok(out)
 }

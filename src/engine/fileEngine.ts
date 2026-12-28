@@ -4,8 +4,10 @@ import {
   ColumnProfile,
   CustomValidationRule,
   DataType,
+  DateFormatOption,
   DedupPolicy,
   EngineConfig,
+  ExportStreamProgress,
   FileSession,
   HealthCheckItem,
   LookupTable,
@@ -15,7 +17,7 @@ import {
 } from '../types';
 import { computeChunkSizeBytes, formatBytes } from './config';
 import { detectFormat } from './formats';
-import { parseValueMap } from './governance';
+import { IncrementalSha256, parseValueMap } from './governance';
 
 function yieldTick(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
@@ -783,7 +785,16 @@ export async function ingestBlobStreaming(opts: {
   skippedFiles?: string[];
   signal: { cancelled: boolean };
   onCheckpoint?: (bytesRead: number, rowsParsed: number) => void;
-  onProgress: (info: { bytesRead: number; totalBytes: number; rowsParsed: number; chunkSizeBytes: number; effectiveYieldMs: number; elapsedMs: number }) => void;
+  onProgress: (info: {
+    bytesRead: number;
+    totalBytes: number;
+    rowsParsed: number;
+    chunkSizeBytes: number;
+    effectiveYieldMs: number;
+    elapsedMs: number;
+    percentOverride?: number;
+    stage?: string;
+  }) => void;
 }): Promise<FileSession> {
   const start = performance.now();
   const { file, fileName, config, sourceLabel, skippedFiles = [], signal, onCheckpoint, onProgress } = opts;
@@ -805,12 +816,43 @@ export async function ingestBlobStreaming(opts: {
 
   // Binary / Lakehouse / Non-gzip archive inspection (shows real header bytes + Rust crate mapping)
   if (!format.browserParse || isNonGzCompressed) {
+    onProgress({
+      bytesRead: 0,
+      totalBytes,
+      rowsParsed: 0,
+      chunkSizeBytes,
+      effectiveYieldMs: config.yieldMs,
+      elapsedMs: Math.round(performance.now() - start),
+      percentOverride: 20,
+      stage: `Inspecting ${format.name} container header...`,
+    });
+    await yieldTick(Math.min(16, Math.max(4, config.yieldMs)));
     const headBuf = await file.slice(0, Math.min(4096, totalBytes)).arrayBuffer();
     const headBytes = new Uint8Array(headBuf);
     const magicBytesHex = bytesToHex(headBytes, 16);
+    onProgress({
+      bytesRead: headBuf.byteLength,
+      totalBytes,
+      rowsParsed: 0,
+      chunkSizeBytes,
+      effectiveYieldMs: config.yieldMs,
+      elapsedMs: Math.round(performance.now() - start),
+      percentOverride: 65,
+      stage: `Computing SHA-256 container fingerprint...`,
+    });
+    await yieldTick(Math.min(16, Math.max(4, config.yieldMs)));
     const sha256 = await computeSha256Hex(headBuf);
     const elapsedMs = Math.round(performance.now() - start);
-    onProgress({ bytesRead: headBuf.byteLength, totalBytes, rowsParsed: 0, chunkSizeBytes, effectiveYieldMs: config.yieldMs, elapsedMs });
+    onProgress({
+      bytesRead: headBuf.byteLength,
+      totalBytes,
+      rowsParsed: 0,
+      chunkSizeBytes,
+      effectiveYieldMs: config.yieldMs,
+      elapsedMs,
+      percentOverride: 96,
+      stage: `Finalizing metadata inspection...`,
+    });
     return {
       id: `ses-${Date.now().toString(36)}`,
       fileName,
@@ -872,6 +914,7 @@ export async function ingestBlobStreaming(opts: {
         if (value) {
           chunks.push(value);
           decompressedBytes += value.byteLength;
+          const gzPct = Math.min(45, Math.max(4, Math.round((decompressedBytes / maxDecompressed) * 45)));
           onProgress({
             bytesRead: Math.min(totalBytes, decompressedBytes),
             totalBytes,
@@ -879,6 +922,8 @@ export async function ingestBlobStreaming(opts: {
             chunkSizeBytes,
             effectiveYieldMs: config.yieldMs,
             elapsedMs: Math.round(performance.now() - start),
+            percentOverride: gzPct,
+            stage: `Decompressing Gzip stream (${formatBytes(decompressedBytes)})...`,
           });
         }
       }
@@ -891,24 +936,31 @@ export async function ingestBlobStreaming(opts: {
     }
   }
 
-  // Chunked streaming text read using File.slice() with adaptive backpressure
+  // Chunked streaming text read using File.slice() with adaptive slice granularity so UI progress is always smooth
   const decoder = new TextDecoder('utf-8', { fatal: false });
   const readableBytes = sourceBlob.size;
+  const maxBrowserTextBytes = 25 * 1024 * 1024;
+  const targetReadBytes = Math.min(readableBytes, maxBrowserTextBytes);
+  const adaptiveSliceBytes = Math.min(
+    chunkSizeBytes,
+    Math.max(8 * 1024, Math.ceil(Math.max(1, targetReadBytes) / 20))
+  );
+  const uiYieldMs = Math.min(config.yieldMs, Math.max(4, Math.floor(240 / Math.max(1, Math.ceil(targetReadBytes / adaptiveSliceBytes)))));
+
   let offset = 0;
   let fullText = '';
   let hasBom = false;
   let rowsEstimate = 0;
   let chunkCounter = 0;
-  let effectiveYieldMs = config.yieldMs;
-  const maxBrowserTextBytes = 25 * 1024 * 1024;
+  let effectiveYieldMs = uiYieldMs;
 
-  while (offset < readableBytes && offset < maxBrowserTextBytes) {
+  while (offset < targetReadBytes) {
     if (signal.cancelled) {
       onCheckpoint?.(offset, rowsEstimate);
       throw new Error('Ingestion cancelled by user.');
     }
     const tickStart = performance.now();
-    const end = Math.min(readableBytes, offset + chunkSizeBytes);
+    const end = Math.min(targetReadBytes, offset + adaptiveSliceBytes);
     const sliceBuf = await sourceBlob.slice(offset, end).arrayBuffer();
     if (offset === 0) {
       const b = new Uint8Array(sliceBuf);
@@ -922,22 +974,26 @@ export async function ingestBlobStreaming(opts: {
     offset = end;
     chunkCounter++;
 
-    // Adaptive backpressure: slow yield gently if a single slice took > 18ms
     const sliceMs = performance.now() - tickStart;
-    if (sliceMs > 18) effectiveYieldMs = Math.min(200, Math.round(config.yieldMs + sliceMs));
-    else effectiveYieldMs = config.yieldMs;
+    if (sliceMs > 18) effectiveYieldMs = Math.min(120, Math.round(uiYieldMs + sliceMs));
+    else effectiveYieldMs = uiYieldMs;
 
     if (chunkCounter % 8 === 0) {
       onCheckpoint?.(offset, rowsEstimate);
     }
 
+    const readFrac = targetReadBytes > 0 ? offset / targetReadBytes : 1;
+    const basePct = isGzip ? 45 : 0;
+    const readSpan = isGzip ? 25 : 65;
     onProgress({
       bytesRead: isGzip ? Math.min(totalBytes, Math.round((offset / Math.max(1, readableBytes)) * totalBytes)) : offset,
       totalBytes,
       rowsParsed: rowsEstimate,
-      chunkSizeBytes,
+      chunkSizeBytes: adaptiveSliceBytes,
       effectiveYieldMs,
       elapsedMs: Math.round(performance.now() - start),
+      percentOverride: Math.min(70, Math.max(3, Math.round(basePct + readFrac * readSpan))),
+      stage: `Reading UTF-8 slices (${formatBytes(offset)} / ${formatBytes(targetReadBytes)})...`,
     });
 
     await yieldTick(effectiveYieldMs);
@@ -948,6 +1004,18 @@ export async function ingestBlobStreaming(opts: {
   }
 
   const truncatedForBrowser = readableBytes > maxBrowserTextBytes || (isGzip && readableBytes >= maxBrowserTextBytes);
+  onProgress({
+    bytesRead: offset,
+    totalBytes,
+    rowsParsed: rowsEstimate,
+    chunkSizeBytes: adaptiveSliceBytes,
+    effectiveYieldMs,
+    elapsedMs: Math.round(performance.now() - start),
+    percentOverride: 74,
+    stage: `Validating structure & line endings...`,
+  });
+  await yieldTick(2);
+
   let hasCrlf = false;
   let hasBareLf = false;
   const sampleEnd = Math.min(fullText.length, 512 * 1024);
@@ -964,6 +1032,18 @@ export async function ingestBlobStreaming(opts: {
   if (totalBytes === 0) {
     throw new Error('E-ING-004: File is empty (0 bytes) and cannot be ingested.');
   }
+
+  onProgress({
+    bytesRead: offset,
+    totalBytes,
+    rowsParsed: rowsEstimate,
+    chunkSizeBytes: adaptiveSliceBytes,
+    effectiveYieldMs,
+    elapsedMs: Math.round(performance.now() - start),
+    percentOverride: 80,
+    stage: `Parsing columns & validating delimiter quotes...`,
+  });
+  await yieldTick(2);
 
   let headers: string[] = [];
   let rows: string[][] = [];
@@ -1042,12 +1122,36 @@ export async function ingestBlobStreaming(opts: {
     );
   }
 
+  onProgress({
+    bytesRead: offset,
+    totalBytes,
+    rowsParsed: rows.length,
+    chunkSizeBytes: adaptiveSliceBytes,
+    effectiveYieldMs,
+    elapsedMs: Math.round(performance.now() - start),
+    percentOverride: 90,
+    stage: `Computing SHA-256 fingerprint & profiling ${headers.length} columns...`,
+  });
+  await yieldTick(2);
+
   const hashBuf = await file.slice(0, Math.min(totalBytes, 8 * 1024 * 1024)).arrayBuffer();
   const sha256 = await computeSha256Hex(hashBuf);
   const profiles = buildProfiles(headers, rows);
   const encodingNote = truncatedForBrowser
     ? `Sampled first 25 MB (${rows.length.toLocaleString()} rows) in browser safely; native Rust engine streams all ${formatBytes(totalBytes)} via ${format.rustCrate}.`
     : 'Valid UTF-8 text stream parsed cleanly in configured slices.';
+
+  onProgress({
+    bytesRead: offset,
+    totalBytes,
+    rowsParsed: rows.length,
+    chunkSizeBytes: adaptiveSliceBytes,
+    effectiveYieldMs,
+    elapsedMs: Math.round(performance.now() - start),
+    percentOverride: 97,
+    stage: `Running file integrity & PII health checks...`,
+  });
+  await yieldTick(2);
 
   const healthChecks = runHealthChecks({
     fileSizeBytes: totalBytes,
@@ -1315,6 +1419,7 @@ export function buildDefaultCastRules(session: FileSession): TypeCastRule[] {
     targetType: p.inferredType,
     enabled: true,
     onFailure: 'coerce_null',
+    fillBlanks: false,
     defaultValue: '',
     allowLossy: true,
     lossyReason: '',
@@ -1340,10 +1445,272 @@ export function collapseMultiSpaces(value: string): string {
   return value.replace(/[ \t\u00A0]{2,}/g, ' ');
 }
 
+const MONTH_ABBRS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+}
+
+export function formatDateFromParts(year: number, month: number, day: number, fmt: DateFormatOption): string {
+  const yyyy = String(year).padStart(4, '0');
+  const mm = String(month).padStart(2, '0');
+  const dd = String(day).padStart(2, '0');
+  switch (fmt) {
+    case 'MM/DD/YYYY':
+      return `${mm}/${dd}/${yyyy}`;
+    case 'DD/MM/YYYY':
+      return `${dd}/${mm}/${yyyy}`;
+    case 'DD-MM-YYYY':
+      return `${dd}-${mm}-${yyyy}`;
+    case 'MM-DD-YYYY':
+      return `${mm}-${dd}-${yyyy}`;
+    case 'YYYY/MM/DD':
+      return `${yyyy}/${mm}/${dd}`;
+    case 'DD MMM YYYY':
+      return `${dd} ${MONTH_ABBRS[month - 1] ?? mm} ${yyyy}`;
+    case 'YYYY-MM-DD':
+    case 'auto':
+    default:
+      return `${yyyy}-${mm}-${dd}`;
+  }
+}
+
+function parseDateOnlyParts(
+  raw: string,
+  preferredFormat: DateFormatOption
+): { ok: true; year: number; month: number; day: number } | { ok: false; error: string } {
+  const val = raw.trim();
+  if (!val) return { ok: false, error: 'Date value is empty.' };
+  // Strict date-only check: reject time components like HH:MM or ISO T00:00
+  if (val.includes(':') || /^\d{4}-\d{2}-\d{2}[T\s]/.test(val)) {
+    return {
+      ok: false,
+      error: 'Date column accepts date-only values without time-of-day (e.g. 2026-01-15 or 01/15/2026).',
+    };
+  }
+
+  // 1. YYYY-MM-DD or YYYY/MM/DD
+  const ymdMatch = /^(\d{4})([/-])(\d{1,2})\2(\d{1,2})$/.exec(val);
+  if (ymdMatch) {
+    const year = Number(ymdMatch[1]);
+    const month = Number(ymdMatch[3]);
+    const day = Number(ymdMatch[4]);
+    if (!isValidCalendarDate(year, month, day)) {
+      return { ok: false, error: `"${val}" is not a real calendar date.` };
+    }
+    return { ok: true, year, month, day };
+  }
+
+  // 2. DD MMM YYYY (e.g. 15 Jan 2026)
+  const monMatch = /^(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})$/.exec(val);
+  if (monMatch) {
+    const day = Number(monMatch[1]);
+    const mIdx = MONTH_ABBRS.findIndex((m) => m.toLowerCase() === monMatch[2].toLowerCase());
+    const year = Number(monMatch[3]);
+    if (mIdx < 0) {
+      return { ok: false, error: `Unknown month abbreviation "${monMatch[2]}".` };
+    }
+    if (!isValidCalendarDate(year, mIdx + 1, day)) {
+      return { ok: false, error: `"${val}" is not a real calendar date.` };
+    }
+    return { ok: true, year, month: mIdx + 1, day };
+  }
+
+  // 3. Numeric D/M/Y or M/D/Y or D-M-Y or M-D-Y
+  const dmyMatch = /^(\d{1,2})([/-])(\d{1,2})\2(\d{4})$/.exec(val);
+  if (dmyMatch) {
+    const first = Number(dmyMatch[1]);
+    const sep = dmyMatch[2];
+    const second = Number(dmyMatch[3]);
+    const year = Number(dmyMatch[4]);
+    const preferDayFirst =
+      preferredFormat === 'DD/MM/YYYY' ||
+      preferredFormat === 'DD-MM-YYYY' ||
+      (preferredFormat === 'auto' && first > 12);
+    const preferMonthFirst =
+      preferredFormat === 'MM/DD/YYYY' || preferredFormat === 'MM-DD-YYYY';
+
+    let month: number;
+    let day: number;
+    if (preferDayFirst) {
+      day = first;
+      month = second;
+    } else if (preferMonthFirst) {
+      month = first;
+      day = second;
+    } else {
+      month = first;
+      day = second;
+    }
+
+    if (preferMonthFirst && month > 12 && second <= 12) {
+      return {
+        ok: false,
+        error: `Month "${first}" exceeds 12 for format ${preferredFormat}. Switch Date Format to ${sep === '/' ? 'DD/MM/YYYY' : 'DD-MM-YYYY'} or enter ${preferredFormat}.`,
+      };
+    }
+    if (preferDayFirst && month > 12 && first <= 12) {
+      return {
+        ok: false,
+        error: `Month "${second}" exceeds 12 for format ${preferredFormat}. Switch Date Format to ${sep === '/' ? 'MM/DD/YYYY' : 'MM-DD-YYYY'} or enter ${preferredFormat}.`,
+      };
+    }
+    if (!isValidCalendarDate(year, month, day)) {
+      return { ok: false, error: `"${val}" is not a real calendar date.` };
+    }
+    return { ok: true, year, month, day };
+  }
+
+  return {
+    ok: false,
+    error: `Invalid date "${val}". Use YYYY-MM-DD, MM/DD/YYYY, DD/MM/YYYY, DD-MM-YYYY, MM-DD-YYYY, YYYY/MM/DD, or DD MMM YYYY.`,
+  };
+}
+
+export function getDefaultValueHint(targetType: DataType, dateFormat: DateFormatOption = 'auto'): string {
+  switch (targetType) {
+    case 'Int64':
+      return 'Whole integer only (e.g. 0, -1, 100)';
+    case 'Float64':
+    case 'Decimal':
+      return 'Whole number or decimal (e.g. 0, 0.00, 12.5, -3.25)';
+    case 'Date':
+      if (dateFormat !== 'auto') {
+        return `Date only — e.g. ${formatDateFromParts(2026, 1, 15, dateFormat)} (${dateFormat})`;
+      }
+      return 'Date only in your preferred format (e.g. 2026-01-15, 01/15/2026, 15-01-2026, 15 Jan 2026)';
+    case 'Timestamp':
+      return 'Date & time (e.g. 2026-01-15 00:00:00 or 2026-01-15T00:00:00Z)';
+    case 'Boolean':
+      return 'Boolean value (e.g. true, false, 1, 0, yes, no)';
+    case 'String':
+    default:
+      return 'Default text (e.g. UNKNOWN, N/A, Not Provided)';
+  }
+}
+
+export function validateDefaultValueForRule(
+  rawDefault: string,
+  rule: Pick<TypeCastRule, 'targetType' | 'dateFormat' | 'trueTokens' | 'falseTokens'>
+): { ok: true; normalized: string } | { ok: false; error: string } {
+  const trimmed = rawDefault.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      error: `Enter a default ${rule.targetType} value (${getDefaultValueHint(rule.targetType, rule.dateFormat)}).`,
+    };
+  }
+
+  switch (rule.targetType) {
+    case 'String':
+      return { ok: true, normalized: rawDefault };
+
+    case 'Int64': {
+      if (!/^[+-]?\d+$/.test(trimmed)) {
+        return {
+          ok: false,
+          error: `"${trimmed}" is not a whole integer. Int64 allows whole numbers only (e.g. 0, -1, 42).`,
+        };
+      }
+      try {
+        const bi = BigInt(trimmed);
+        const minI64 = -9223372036854775808n;
+        const maxI64 = 9223372036854775807n;
+        if (bi < minI64 || bi > maxI64) {
+          return { ok: false, error: `"${trimmed}" overflows signed 64-bit integer range.` };
+        }
+        return { ok: true, normalized: bi.toString() };
+      } catch {
+        return { ok: false, error: `"${trimmed}" is not a valid whole integer.` };
+      }
+    }
+
+    case 'Float64':
+    case 'Decimal': {
+      if (!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) {
+        return {
+          ok: false,
+          error: `"${trimmed}" is not numeric. ${rule.targetType} accepts whole numbers or decimals (e.g. 0, 10, 12.50).`,
+        };
+      }
+      const num = Number(trimmed);
+      if (!Number.isFinite(num)) {
+        return { ok: false, error: `"${trimmed}" is not a finite number.` };
+      }
+      let clean = trimmed.startsWith('+') ? trimmed.slice(1) : trimmed;
+      if (clean.startsWith('.')) clean = `0${clean}`;
+      if (clean.startsWith('-.')) clean = `-0${clean.slice(1)}`;
+      return { ok: true, normalized: clean };
+    }
+
+    case 'Boolean': {
+      const low = trimmed.toLowerCase();
+      const trues = rule.trueTokens.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
+      const falses = rule.falseTokens.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
+      if (low === 'true' || trues.includes(low)) return { ok: true, normalized: 'true' };
+      if (low === 'false' || falses.includes(low)) return { ok: true, normalized: 'false' };
+      return {
+        ok: false,
+        error: `"${trimmed}" is not a valid Boolean (use true/false or configured tokens: ${rule.trueTokens} / ${rule.falseTokens}).`,
+      };
+    }
+
+    case 'Date': {
+      const parsed = parseDateOnlyParts(trimmed, rule.dateFormat);
+      if (!parsed.ok) return parsed;
+      const normalized =
+        rule.dateFormat === 'auto'
+          ? trimmed
+          : formatDateFromParts(parsed.year, parsed.month, parsed.day, rule.dateFormat);
+      return { ok: true, normalized };
+    }
+
+    case 'Timestamp': {
+      const tsMatch = /^(.+?)[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i.exec(trimmed);
+      if (!tsMatch) {
+        return {
+          ok: false,
+          error: `"${trimmed}" is not a valid Timestamp (expected date + HH:MM:SS, e.g. 2026-01-15 00:00:00 or 2026-01-15T00:00:00Z).`,
+        };
+      }
+      const dateCheck = parseDateOnlyParts(tsMatch[1], rule.dateFormat);
+      if (!dateCheck.ok) {
+        return { ok: false, error: `Invalid date part in Timestamp: ${dateCheck.error}` };
+      }
+      const hh = Number(tsMatch[2]);
+      const mm = Number(tsMatch[3]);
+      const ss = tsMatch[4] !== undefined ? Number(tsMatch[4]) : 0;
+      if (hh > 23 || mm > 59 || ss > 59) {
+        return { ok: false, error: `Invalid time-of-day in "${trimmed}" (hours 00-23, min/sec 00-59).` };
+      }
+      return { ok: true, normalized: trimmed };
+    }
+  }
+}
+
+export function validateAllRuleDefaults(
+  castRules: TypeCastRule[]
+): Array<{ column: string; targetType: DataType; error: string }> {
+  const issues: Array<{ column: string; targetType: DataType; error: string }> = [];
+  for (const r of castRules) {
+    if (!r.enabled) continue;
+    if (r.fillBlanks || r.onFailure === 'default_value') {
+      const res = validateDefaultValueForRule(r.defaultValue ?? '', r);
+      if (!res.ok) {
+        issues.push({ column: r.column, targetType: r.targetType, error: res.error });
+      }
+    }
+  }
+  return issues;
+}
+
 export function applyCastToCell(
   rawValue: string,
   rule: TypeCastRule
-): { value: string; ok: boolean; lossy?: boolean; reason?: string } {
+): { value: string; ok: boolean; lossy?: boolean; blankFilled?: boolean; reason?: string } {
   let val = rule.trimWhitespace ? rawValue.trim() : rawValue;
   if (rule.collapseWhitespace) {
     val = collapseMultiSpaces(val);
@@ -1355,8 +1722,21 @@ export function applyCastToCell(
       val = mapped;
     }
   }
-  if (val === '' || val.toLowerCase() === 'null' || val.toLowerCase() === 'n/a') {
-    if (rule.targetType === 'String' && val === '') return { value: '', ok: true };
+  const lowerBlankCheck = val.trim().toLowerCase();
+  const isBlankCell =
+    val.trim() === '' ||
+    (rule.targetType !== 'String' &&
+      (lowerBlankCheck === 'null' || lowerBlankCheck === 'n/a' || lowerBlankCheck === 'na' || lowerBlankCheck === 'none'));
+
+  if (isBlankCell) {
+    if (rule.fillBlanks) {
+      const defCheck = validateDefaultValueForRule(rule.defaultValue ?? '', rule);
+      if (defCheck.ok) {
+        return { value: defCheck.normalized, ok: true, blankFilled: true };
+      }
+      return { value: rawValue, ok: false, reason: `Invalid blank default: ${defCheck.error}` };
+    }
+    if (rule.targetType === 'String' && val.trim() === '') return { value: '', ok: true };
     return { value: '', ok: false, reason: 'Null/empty token' };
   }
 
@@ -1434,35 +1814,69 @@ export function applyCastToCell(
   }
 
   if (rule.targetType === 'Date' || rule.targetType === 'Timestamp') {
-    const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(val);
-    if (iso) {
-      const droppedTime = rule.targetType === 'Date' && val.length > 10;
+    if (rule.targetType === 'Timestamp') {
+      const tsMatch = /^(.+?)[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i.exec(val);
+      if (tsMatch) {
+        const dp = parseDateOnlyParts(tsMatch[1], rule.dateFormat);
+        if (dp.ok) {
+          const hh = Number(tsMatch[2]);
+          const mm = Number(tsMatch[3]);
+          const ss = tsMatch[4] !== undefined ? Number(tsMatch[4]) : 0;
+          if (hh <= 23 && mm <= 59 && ss <= 59) {
+            const isoDate = formatDateFromParts(dp.year, dp.month, dp.day, 'YYYY-MM-DD');
+            const hhStr = String(hh).padStart(2, '0');
+            const mmStr = String(mm).padStart(2, '0');
+            const ssStr = String(ss).padStart(2, '0');
+            const tz = tsMatch[5] || 'Z';
+            return { value: `${isoDate}T${hhStr}:${mmStr}:${ssStr}${tz}`, ok: true };
+          }
+        }
+      }
+      const dateOnly = parseDateOnlyParts(val, rule.dateFormat);
+      if (dateOnly.ok) {
+        const isoDate = formatDateFromParts(dateOnly.year, dateOnly.month, dateOnly.day, 'YYYY-MM-DD');
+        return { value: `${isoDate}T00:00:00Z`, ok: true };
+      }
+      return { value: rawValue, ok: false, reason: `Invalid timestamp "${rawValue}"` };
+    }
+
+    const tsPrefix = /^(.+?)[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/i.exec(val);
+    const dateInput = tsPrefix ? tsPrefix[1] : val;
+    const dp = parseDateOnlyParts(dateInput, rule.dateFormat);
+    if (dp.ok) {
+      const outFmt = rule.dateFormat === 'auto' ? 'YYYY-MM-DD' : rule.dateFormat;
       return {
-        value: rule.targetType === 'Date' ? `${iso[1]}-${iso[2]}-${iso[3]}` : `${iso[1]}-${iso[2]}-${iso[3]}T00:00:00Z`,
+        value: formatDateFromParts(dp.year, dp.month, dp.day, outFmt),
         ok: true,
-        lossy: droppedTime,
+        lossy: Boolean(tsPrefix),
       };
     }
-    const slash = /^(\d{2})[/-](\d{2})[/-](\d{4})$/.exec(val);
-    if (slash) {
-      const a = Number(slash[1]);
-      const b = Number(slash[2]);
-      const y = slash[3];
-      let m = a;
-      let d = b;
-      if (rule.dateFormat === 'DD/MM/YYYY' || (rule.dateFormat === 'auto' && a > 12)) {
-        d = a;
-        m = b;
-      }
-      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-        const out = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-        return { value: rule.targetType === 'Date' ? out : `${out}T00:00:00Z`, ok: true };
-      }
-    }
-    return { value: rawValue, ok: false, reason: `Invalid date "${rawValue}"` };
+    return { value: rawValue, ok: false, reason: dp.error };
   }
 
   return { value: val, ok: true };
+}
+
+export function previewCastCell(
+  rawValue: string,
+  rule: TypeCastRule
+): { value: string; ok: boolean; lossy?: boolean; blankFilled?: boolean; defaulted?: boolean; reason?: string } {
+  const res = applyCastToCell(rawValue, rule);
+  if (res.ok) return res;
+  if (rule.onFailure === 'default_value') {
+    const def = validateDefaultValueForRule(rule.defaultValue ?? '', rule);
+    if (def.ok) {
+      return { value: def.normalized, ok: true, defaulted: true };
+    }
+    return { value: rawValue, ok: false, reason: def.error };
+  }
+  if (rule.onFailure === 'coerce_null') {
+    return { value: '', ok: true, reason: res.reason };
+  }
+  if (rule.onFailure === 'keep_raw') {
+    return { value: rawValue, ok: true, reason: res.reason };
+  }
+  return res;
 }
 
 export function executeTransform(
@@ -1506,8 +1920,13 @@ export function executeTransform(
   let abortReason: string | undefined;
 
   const limitRows = dedupOptions?.maxRows ? Math.min(session.rows.length, dedupOptions.maxRows) : session.rows.length;
+  const defaultIssues = validateAllRuleDefaults(castRules);
+  if (defaultIssues.length > 0) {
+    abortedAtRow = 1;
+    abortReason = `Invalid default value on "${defaultIssues[0].column}" (${defaultIssues[0].targetType}): ${defaultIssues[0].error}`;
+  }
 
-  for (let rIdx = 0; rIdx < limitRows; rIdx++) {
+  for (let rIdx = 0; rIdx < limitRows && abortedAtRow === undefined; rIdx++) {
     const row = session.rows[rIdx];
     const outRow: string[] = [];
     let rejectReason: string | null = null;
@@ -1522,6 +1941,9 @@ export function executeTransform(
       }
       const res = applyCastToCell(raw, rule);
       if (res.ok) {
+        if (res.blankFilled) {
+          defaultedCells++;
+        }
         if (res.lossy) {
           lossyConversions++;
           lossyByColumn[header] = (lossyByColumn[header] ?? 0) + 1;
@@ -1540,8 +1962,14 @@ export function executeTransform(
           rejectReason = `${header}: ${res.reason}`;
           outRow.push(raw);
         } else if (rule.onFailure === 'default_value') {
+          const defCheck = validateDefaultValueForRule(rule.defaultValue ?? '', rule);
+          if (!defCheck.ok) {
+            abortedAtRow = rIdx + 2;
+            abortReason = `Column "${header}" invalid default: ${defCheck.error}`;
+            break;
+          }
           defaultedCells++;
-          outRow.push(rule.defaultValue);
+          outRow.push(defCheck.normalized);
         } else if (rule.onFailure === 'keep_raw') {
           outRow.push(raw);
         } else {
@@ -1766,6 +2194,50 @@ export async function executeTransformAsync(params: {
       .slice(0, 3)
       .join(', ') || session.headers[0] || 'all columns';
 
+  const defaultIssues = validateAllRuleDefaults(castRules);
+  if (defaultIssues.length > 0) {
+    const first = defaultIssues[0];
+    const msg = `Invalid default value on "${first.column}" (${first.targetType}): ${first.error}`;
+    emitProgress({
+      status: 'aborted',
+      stage: 'Blocked · Invalid Typed Default Value',
+      detail: msg,
+      percent: 0,
+      currentBatch: 0,
+      rowsProcessed: 0,
+      activeColumn: first.column,
+      cleanRowsCount: 0,
+      rejectedRowsCount: 0,
+      coercedNulls: 0,
+      defaultedCells: 0,
+      lossyConversions: 0,
+      estimatedRemainingMs: 0,
+      abortReason: msg,
+    });
+    return {
+      cleanRows: [],
+      rejectedRows: [],
+      elapsedMs: Math.max(1, Math.round(performance.now() - start)),
+      cancelled: false,
+      summary: {
+        totalRows: limitRows,
+        cleanRows: 0,
+        rejectedRows: 0,
+        dedupedRows: 0,
+        coercedNulls: 0,
+        defaultedCells: 0,
+        lossyConversions: 0,
+        lossyByColumn: {},
+        lossyApprovals,
+        sampleLossyDiffs: [],
+        unacknowledgedLossyColumns,
+        abortedAtRow: 1,
+        abortReason: msg,
+        columnErrors: {},
+      },
+    };
+  }
+
   for (let batchIdx = 0; batchIdx < totalBatches; batchIdx++) {
     if (signal.cancelled) {
       const processed = Math.min(limitRows, batchIdx * batchSize);
@@ -1826,6 +2298,9 @@ export async function executeTransformAsync(params: {
         lastActiveCol = header;
         const res = applyCastToCell(raw, rule);
         if (res.ok) {
+          if (res.blankFilled) {
+            defaultedCells++;
+          }
           if (res.lossy) {
             lossyConversions++;
             lossyByColumn[header] = (lossyByColumn[header] ?? 0) + 1;
@@ -1844,8 +2319,14 @@ export async function executeTransformAsync(params: {
             rejectReason = `${header}: ${res.reason}`;
             outRow.push(raw);
           } else if (rule.onFailure === 'default_value') {
+            const defCheck = validateDefaultValueForRule(rule.defaultValue ?? '', rule);
+            if (!defCheck.ok) {
+              abortedAtRow = rIdx + 2;
+              abortReason = `Column "${header}" invalid default: ${defCheck.error}`;
+              break;
+            }
             defaultedCells++;
-            outRow.push(rule.defaultValue);
+            outRow.push(defCheck.normalized);
           } else if (rule.onFailure === 'keep_raw') {
             outRow.push(raw);
           } else {
@@ -2045,6 +2526,330 @@ export function serializeJsonl(headers: string[], rows: string[][]): string {
       return JSON.stringify(obj);
     })
     .join('\n');
+}
+
+export function buildTransformSignature(params: {
+  session: FileSession;
+  castRules: TypeCastRule[];
+  strictMode: boolean;
+  pkColumns: string[];
+  dedupPolicy: DedupPolicy;
+}): string {
+  const { session, castRules, strictMode, pkColumns, dedupPolicy } = params;
+  return JSON.stringify({
+    file: session.fileName,
+    sha256: session.sha256,
+    rows: session.totalRows,
+    strictMode,
+    dedupPolicy,
+    pkColumns,
+    castRules,
+  });
+}
+
+function escapeCsvCell(v: string): string {
+  return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+}
+
+function escapeXmlCell(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function sanitizeXmlTagName(raw: string, idx: number): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_.-]/g, '_');
+  if (!cleaned) return `col_${idx + 1}`;
+  return /^[a-zA-Z_]/.test(cleaned) ? cleaned : `_${cleaned}`;
+}
+
+function parseMaybeNestedJson(cell: string): unknown {
+  const t = cell.trim();
+  if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
+    try {
+      return JSON.parse(t);
+    } catch {
+      return cell;
+    }
+  }
+  return cell;
+}
+
+export async function executeExportStreamAsync(params: {
+  format: 'csv' | 'json' | 'jsonl' | 'xml' | 'fwf' | 'gz';
+  headers: string[];
+  rows: string[][];
+  yieldMs?: number;
+  writableStream?: {
+    write: (data: Uint8Array) => Promise<void>;
+    close: () => Promise<void>;
+    abort?: () => Promise<void>;
+  } | null;
+  signal: { cancelled: boolean };
+  onProgress: (p: ExportStreamProgress) => void;
+}): Promise<{
+  blob: Blob | null;
+  sha256: string;
+  bytesWritten: number;
+  elapsedMs: number;
+  cancelled: boolean;
+}> {
+  const { format, headers, rows, yieldMs = 2, writableStream = null, signal, onProgress } = params;
+  const start = performance.now();
+  const totalRows = rows.length;
+  const colCount = Math.max(1, headers.length);
+  const chunkRows = Math.max(250, Math.min(8000, Math.floor(64000 / colCount)));
+  const enc = new TextEncoder();
+  const hasher = new IncrementalSha256();
+  const parts: BlobPart[] = [];
+  let bytesWritten = 0;
+  const streamingToDisk = Boolean(writableStream);
+
+  // Optional gzip stream pipeline for .csv.gz
+  let gzipWriter: WritableStreamDefaultWriter<BufferSource> | null = null;
+  let gzipDonePromise: Promise<void> | null = null;
+  if (format === 'gz') {
+    if (typeof CompressionStream === 'undefined') {
+      throw new Error('This browser does not support CompressionStream("gzip"). Export CSV or use the Rust desktop app.');
+    }
+    const cs = new CompressionStream('gzip');
+    gzipWriter = cs.writable.getWriter();
+    const reader = cs.readable.getReader();
+    gzipDonePromise = (async () => {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          hasher.update(value);
+          bytesWritten += value.byteLength;
+          if (writableStream) {
+            await writableStream.write(value);
+          } else {
+            parts.push(new Uint8Array(value).buffer);
+          }
+        }
+      }
+    })();
+  }
+
+  const pushRawBytes = async (chunk: Uint8Array) => {
+    if (chunk.byteLength === 0) return;
+    if (gzipWriter) {
+      const buf: Uint8Array<ArrayBuffer> =
+        chunk.buffer instanceof ArrayBuffer
+          ? (chunk as Uint8Array<ArrayBuffer>)
+          : new Uint8Array(chunk);
+      await gzipWriter.write(buf);
+    } else {
+      hasher.update(chunk);
+      bytesWritten += chunk.byteLength;
+      if (writableStream) {
+        await writableStream.write(chunk);
+      } else {
+        parts.push(new Uint8Array(chunk).buffer);
+      }
+    }
+  };
+
+  const emit = (
+    patch: Partial<ExportStreamProgress> & Pick<ExportStreamProgress, 'status' | 'stage' | 'detail' | 'percent'>
+  ) => {
+    const elapsedMs = Math.max(1, Math.round(performance.now() - start));
+    const rowsWritten = patch.rowsWritten ?? 0;
+    const rowsPerSec = elapsedMs > 0 ? Math.round((rowsWritten / elapsedMs) * 1000) : 0;
+    let estimatedRemainingMs = patch.estimatedRemainingMs ?? null;
+    if (estimatedRemainingMs === null && patch.status === 'running' && rowsWritten > 0 && rowsWritten < totalRows) {
+      const rate = rowsWritten / elapsedMs;
+      estimatedRemainingMs = Math.max(0, Math.round((totalRows - rowsWritten) / Math.max(0.001, rate)));
+    }
+    onProgress({
+      rowsWritten,
+      totalRows,
+      bytesWritten,
+      elapsedMs,
+      estimatedRemainingMs,
+      rowsPerSec,
+      streamingToDisk,
+      ...patch,
+    });
+  };
+
+  try {
+    // For FWF we need column widths across rows, computed in non-blocking chunks
+    let fwfWidths: number[] = [];
+    if (format === 'fwf') {
+      fwfWidths = headers.map((h) => Math.max(h.length, 4));
+      for (let i = 0; i < totalRows; i += chunkRows) {
+        if (signal.cancelled) {
+          if (writableStream?.abort) await writableStream.abort();
+          emit({
+            status: 'cancelled',
+            stage: 'Export Cancelled',
+            detail: `Cancelled during width scan at row ${i.toLocaleString()} of ${totalRows.toLocaleString()}.`,
+            percent: 5,
+            rowsWritten: 0,
+            estimatedRemainingMs: 0,
+          });
+          return { blob: null, sha256: '', bytesWritten: 0, elapsedMs: Math.round(performance.now() - start), cancelled: true };
+        }
+        const end = Math.min(totalRows, i + chunkRows);
+        for (let r = i; r < end; r++) {
+          const row = rows[r];
+          for (let c = 0; c < headers.length; c++) {
+            const len = (row[c] ?? '').replace(/[\r\n]/g, ' ').length;
+            if (len > fwfWidths[c]) fwfWidths[c] = len;
+          }
+        }
+        emit({
+          status: 'running',
+          stage: 'Stage 1/2 · Measuring Fixed-Width Columns',
+          detail: `Scanned ${end.toLocaleString()} / ${totalRows.toLocaleString()} rows for max column padding...`,
+          percent: Math.round((end / Math.max(1, totalRows)) * 20),
+          rowsWritten: 0,
+        });
+        await yieldTick(yieldMs);
+      }
+      fwfWidths = fwfWidths.map((w) => w + 2);
+    }
+
+    // Write file header / preamble
+    const xmlTags = format === 'xml' ? headers.map((h, i) => sanitizeXmlTagName(h, i)) : [];
+    if (format === 'csv' || format === 'gz') {
+      await pushRawBytes(enc.encode(headers.map(escapeCsvCell).join(',') + (totalRows > 0 ? '\n' : '')));
+    } else if (format === 'json') {
+      await pushRawBytes(enc.encode(totalRows > 0 ? '[\n' : '[]\n'));
+    } else if (format === 'xml') {
+      await pushRawBytes(enc.encode('<?xml version="1.0" encoding="UTF-8"?>\n<records>\n'));
+    } else if (format === 'fwf') {
+      const hdrLine = headers.map((h, i) => h.padEnd(fwfWidths[i], ' ')).join('') + '\n';
+      await pushRawBytes(enc.encode(hdrLine));
+    }
+
+    const startPct = format === 'fwf' ? 20 : 2;
+    for (let i = 0; i < totalRows; i += chunkRows) {
+      if (signal.cancelled) {
+        if (gzipWriter) {
+          try { await gzipWriter.abort(); } catch { /* ignore */ }
+        }
+        if (writableStream?.abort) {
+          try { await writableStream.abort(); } catch { /* ignore */ }
+        }
+        emit({
+          status: 'cancelled',
+          stage: 'Export Cancelled by Operator',
+          detail: `Stopped at row ${i.toLocaleString()} of ${totalRows.toLocaleString()} (${formatBytes(bytesWritten)} written).`,
+          percent: Math.round((i / Math.max(1, totalRows)) * 95),
+          rowsWritten: i,
+          estimatedRemainingMs: 0,
+        });
+        return { blob: null, sha256: '', bytesWritten, elapsedMs: Math.round(performance.now() - start), cancelled: true };
+      }
+
+      const end = Math.min(totalRows, i + chunkRows);
+      const textChunks: string[] = [];
+
+      if (format === 'csv' || format === 'gz') {
+        for (let r = i; r < end; r++) {
+          const row = rows[r];
+          const line = headers.map((_, ci) => escapeCsvCell(row[ci] ?? '')).join(',');
+          textChunks.push(r + 1 < totalRows ? `${line}\n` : line);
+        }
+      } else if (format === 'jsonl') {
+        for (let r = i; r < end; r++) {
+          const row = rows[r];
+          const obj: Record<string, string> = {};
+          for (let ci = 0; ci < headers.length; ci++) obj[headers[ci]] = row[ci] ?? '';
+          textChunks.push(r + 1 < totalRows ? `${JSON.stringify(obj)}\n` : JSON.stringify(obj));
+        }
+      } else if (format === 'json') {
+        for (let r = i; r < end; r++) {
+          const row = rows[r];
+          const obj: Record<string, unknown> = {};
+          for (let ci = 0; ci < headers.length; ci++) obj[headers[ci]] = parseMaybeNestedJson(row[ci] ?? '');
+          const serialized = JSON.stringify(obj);
+          textChunks.push(r + 1 < totalRows ? `  ${serialized},\n` : `  ${serialized}\n`);
+        }
+      } else if (format === 'xml') {
+        for (let r = i; r < end; r++) {
+          const row = rows[r];
+          let block = '  <record>\n';
+          for (let ci = 0; ci < xmlTags.length; ci++) {
+            block += `    <${xmlTags[ci]}>${escapeXmlCell(row[ci] ?? '')}</${xmlTags[ci]}>\n`;
+          }
+          block += '  </record>\n';
+          textChunks.push(block);
+        }
+      } else if (format === 'fwf') {
+        for (let r = i; r < end; r++) {
+          const row = rows[r];
+          const line = headers
+            .map((_, ci) => (row[ci] ?? '').replace(/[\r\n]/g, ' ').padEnd(fwfWidths[ci], ' '))
+            .join('');
+          textChunks.push(`${line}\n`);
+        }
+      }
+
+      await pushRawBytes(enc.encode(textChunks.join('')));
+
+      const pct = Math.min(97, Math.round(startPct + (end / Math.max(1, totalRows)) * (97 - startPct)));
+      emit({
+        status: 'running',
+        stage: streamingToDisk ? 'Streaming Directly to Disk + Hashing SHA-256' : 'Streaming Chunked Serialization + Hashing SHA-256',
+        detail: `Written ${end.toLocaleString()} / ${totalRows.toLocaleString()} rows (${formatBytes(bytesWritten)} emitted)`,
+        percent: pct,
+        rowsWritten: end,
+      });
+      await yieldTick(yieldMs);
+    }
+
+    // Write trailing wrapper
+    if (format === 'json' && totalRows > 0) {
+      await pushRawBytes(enc.encode(']\n'));
+    } else if (format === 'xml') {
+      await pushRawBytes(enc.encode('</records>\n'));
+    }
+
+    if (gzipWriter && gzipDonePromise) {
+      await gzipWriter.close();
+      await gzipDonePromise;
+    }
+
+    if (writableStream) {
+      await writableStream.close();
+    }
+
+    const sha256 = hasher.digestHex();
+    const totalElapsedMs = Math.max(1, Math.round(performance.now() - start));
+    const mimeMap: Record<typeof format, string> = {
+      csv: 'text/csv;charset=utf-8',
+      json: 'application/json;charset=utf-8',
+      jsonl: 'application/x-ndjson;charset=utf-8',
+      xml: 'application/xml;charset=utf-8',
+      fwf: 'text/plain;charset=utf-8',
+      gz: 'application/gzip',
+    };
+    const blob = writableStream ? null : new Blob(parts, { type: mimeMap[format] });
+
+    emit({
+      status: 'completed',
+      stage: 'Completed · Export & SHA-256 Verified',
+      detail: `${totalRows.toLocaleString()} rows (${formatBytes(bytesWritten)}) written and verified.`,
+      percent: 100,
+      rowsWritten: totalRows,
+      elapsedMs: totalElapsedMs,
+      estimatedRemainingMs: 0,
+    });
+
+    return { blob, sha256, bytesWritten, elapsedMs: totalElapsedMs, cancelled: false };
+  } catch (err) {
+    if (writableStream?.abort) {
+      try { await writableStream.abort(); } catch { /* ignore */ }
+    }
+    throw err;
+  }
 }
 
 export function generateOverallMarkdownReport(params: {

@@ -1,14 +1,21 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Download, PackageCheck } from 'lucide-react';
 import {
   AuditEvent,
+  CachedTransformOutput,
+  CastExecutionSummary,
   DedupPolicy,
   FileSession,
   PkCheckResult,
   RuleCheckResult,
   TypeCastRule,
 } from '../../types';
-import { downloadTextFile, executeTransform, generateOverallMarkdownReport } from '../../engine/fileEngine';
+import {
+  buildTransformSignature,
+  downloadTextFile,
+  executeTransformAsync,
+  generateOverallMarkdownReport,
+} from '../../engine/fileEngine';
 import { formatBytes } from '../../engine/config';
 import { audit } from '../../engine/audit';
 
@@ -21,7 +28,24 @@ interface ReportFormProps {
   dedupPolicy?: DedupPolicy;
   auditEvents?: AuditEvent[];
   appliedTemplateName?: string;
+  cachedTransform?: CachedTransformOutput | null;
+  onCacheTransform?: (next: CachedTransformOutput) => void;
 }
+
+const EMPTY_SUMMARY: CastExecutionSummary = {
+  totalRows: 0,
+  cleanRows: 0,
+  rejectedRows: 0,
+  dedupedRows: 0,
+  coercedNulls: 0,
+  defaultedCells: 0,
+  lossyConversions: 0,
+  lossyByColumn: {},
+  lossyApprovals: [],
+  sampleLossyDiffs: [],
+  unacknowledgedLossyColumns: [],
+  columnErrors: {},
+};
 
 const formAudit = audit.forForm('OverallReport');
 
@@ -34,29 +58,67 @@ export const ReportForm: React.FC<ReportFormProps> = ({
   dedupPolicy = 'none',
   auditEvents = [],
   appliedTemplateName,
+  cachedTransform = null,
+  onCacheTransform,
 }) => {
-  const castSummary = useMemo(() => {
-    if (!session || !session.isTextParsed) {
-      return {
-        totalRows: 0,
-        cleanRows: 0,
-        rejectedRows: 0,
-        dedupedRows: 0,
-        coercedNulls: 0,
-        defaultedCells: 0,
-        lossyConversions: 0,
-        lossyByColumn: {},
-        lossyApprovals: [],
-        sampleLossyDiffs: [],
-        unacknowledgedLossyColumns: [],
-        columnErrors: {},
-      };
-    }
-    return executeTransform(session, castRules, session.configSnapshot.strictMode, {
+  const [localCache, setLocalCache] = useState<CachedTransformOutput | null>(null);
+  const [computingPct, setComputingPct] = useState<number | null>(null);
+
+  const signature = useMemo(() => {
+    if (!session || !session.isTextParsed) return '';
+    return buildTransformSignature({
+      session,
+      castRules,
+      strictMode: session.configSnapshot.strictMode,
       pkColumns,
-      policy: dedupPolicy,
-    }).summary;
+      dedupPolicy,
+    });
   }, [session, castRules, pkColumns, dedupPolicy]);
+
+  const activeCache = useMemo(() => {
+    if (!signature) return null;
+    if (cachedTransform && cachedTransform.signature === signature) return cachedTransform;
+    if (localCache && localCache.signature === signature) return localCache;
+    return null;
+  }, [signature, cachedTransform, localCache]);
+
+  useEffect(() => {
+    if (!session || !session.isTextParsed || !signature || activeCache) {
+      setComputingPct(null);
+      return;
+    }
+    const signal = { cancelled: false };
+    setComputingPct(5);
+    void executeTransformAsync({
+      session,
+      castRules,
+      strictMode: session.configSnapshot.strictMode,
+      yieldMs: session.configSnapshot.yieldMs,
+      maxRamMb: session.configSnapshot.maxRamMb,
+      dedupOptions: { pkColumns, policy: dedupPolicy },
+      signal,
+      onProgress: (p) => {
+        if (!signal.cancelled) setComputingPct(p.percent);
+      },
+    }).then((res) => {
+      if (signal.cancelled || res.cancelled) return;
+      const entry: CachedTransformOutput = {
+        signature,
+        cleanRows: res.cleanRows,
+        rejectedRows: res.rejectedRows,
+        summary: res.summary,
+        elapsedMs: res.elapsedMs,
+      };
+      setLocalCache(entry);
+      onCacheTransform?.(entry);
+      setComputingPct(null);
+    });
+    return () => {
+      signal.cancelled = true;
+    };
+  }, [session, signature, activeCache, castRules, pkColumns, dedupPolicy, onCacheTransform]);
+
+  const castSummary = activeCache?.summary ?? EMPTY_SUMMARY;
 
   if (!session) {
     return (
@@ -132,6 +194,13 @@ export const ReportForm: React.FC<ReportFormProps> = ({
 
   return (
     <div className="space-y-5 text-[13px]">
+      {computingPct !== null && (
+        <div className="p-3 bg-emerald-50/50 border border-emerald-200 rounded-md flex items-center justify-between gap-3 text-[12px] text-[#065f46]">
+          <span>Compiling transformation metrics asynchronously...</span>
+          <span className="font-mono font-semibold tabular-nums">{computingPct}%</span>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-3">
         <div>
           <h3 className="text-[15px] font-semibold text-slate-900">End-to-End File Run Report</h3>

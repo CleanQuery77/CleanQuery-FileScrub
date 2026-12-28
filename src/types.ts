@@ -35,6 +35,7 @@ export interface EngineConfig {
   workerThreads: number;
   yieldMs: number;
   auditDir: string;
+  templatesDir: string;
   auditFormat: 'readable' | 'ndjson';
   auditRotationMb: number;
   auditRetentionDays: number;
@@ -117,6 +118,7 @@ export interface FileSession {
 export interface IngestProgress {
   status: IngestStatus;
   fileName: string;
+  stage?: string;
   bytesRead: number;
   totalBytes: number;
   rowsParsed: number;
@@ -202,12 +204,24 @@ export interface PkCheckResult {
 
 export type RoundingMode = 'round' | 'floor' | 'ceil' | 'truncate';
 
+export type DateFormatOption =
+  | 'auto'
+  | 'YYYY-MM-DD'
+  | 'MM/DD/YYYY'
+  | 'DD/MM/YYYY'
+  | 'DD-MM-YYYY'
+  | 'MM-DD-YYYY'
+  | 'YYYY/MM/DD'
+  | 'DD MMM YYYY';
+
 export interface TypeCastRule {
   column: string;
+  renameTo?: string;
   sourceType: DataType;
   targetType: DataType;
   enabled: boolean;
   onFailure: OnCastFailure;
+  fillBlanks: boolean;
   defaultValue: string;
   allowLossy: boolean;
   lossyReason: string;
@@ -226,7 +240,7 @@ export interface TypeCastRule {
   prefix: string;
   suffix: string;
   // Date options
-  dateFormat: 'auto' | 'YYYY-MM-DD' | 'MM/DD/YYYY' | 'DD/MM/YYYY';
+  dateFormat: DateFormatOption;
   // Boolean options
   trueTokens: string;
   falseTokens: string;
@@ -272,6 +286,28 @@ export interface CastApplyProgress {
   dedupedRows: number;
   isMemoryExpensive: boolean;
   abortReason?: string;
+}
+
+export interface CachedTransformOutput {
+  signature: string;
+  cleanRows: string[][];
+  rejectedRows: Array<{ rowNum: number; reason: string; row: string[] }>;
+  summary: CastExecutionSummary;
+  elapsedMs: number;
+}
+
+export interface ExportStreamProgress {
+  status: 'idle' | 'running' | 'completed' | 'cancelled' | 'error';
+  stage: string;
+  detail: string;
+  percent: number;
+  rowsWritten: number;
+  totalRows: number;
+  bytesWritten: number;
+  elapsedMs: number;
+  estimatedRemainingMs: number | null;
+  rowsPerSec: number;
+  streamingToDisk: boolean;
 }
 
 export interface RuleTemplate {

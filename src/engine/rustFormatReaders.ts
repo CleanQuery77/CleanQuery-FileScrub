@@ -24,7 +24,8 @@ fn cell_to_string(cell: &Data) -> String {
     }
 }
 
-/// Reads the first non-empty worksheet of an Excel / ODS workbook (.xlsx, .xlsm, .xlsb, .xls, .ods).
+/// Reads all data worksheets with matching headers from an Excel / ODS workbook (.xlsx, .xlsm, .xlsb, .xls, .ods).
+/// Automatically combines split worksheets (e.g. Data_1, Data_2, ...) produced for >1,048,575 row exports.
 pub fn read_excel_table(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>, usize), CleanQueryError> {
     let mut workbook = open_workbook_auto(path).map_err(|e| {
         CleanQueryError::domain(
@@ -39,6 +40,9 @@ pub fn read_excel_table(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>, u
     if sheet_names.is_empty() {
         return Ok((Vec::new(), Vec::new(), 0));
     }
+
+    let mut base_headers: Vec<String> = Vec::new();
+    let mut all_rows: Vec<Vec<String>> = Vec::new();
 
     for sheet_name in sheet_names {
         let range = match workbook.worksheet_range(&sheet_name) {
@@ -64,8 +68,14 @@ pub fn read_excel_table(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>, u
             })
             .collect();
 
-        let col_count = headers.len();
-        let mut rows = Vec::new();
+        if base_headers.is_empty() {
+            base_headers = headers;
+        } else if headers != base_headers {
+            // Stop combining if another sheet has an unrelated schema (e.g. summary tab)
+            continue;
+        }
+
+        let col_count = base_headers.len();
         for row in iter {
             let mut vals: Vec<String> = row.iter().map(cell_to_string).collect();
             let all_empty = vals.iter().all(|v| v.trim().is_empty());
@@ -73,14 +83,12 @@ pub fn read_excel_table(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>, u
                 continue;
             }
             vals.resize(col_count, String::new());
-            rows.push(vals);
+            all_rows.push(vals);
         }
-
-        let total = rows.len();
-        return Ok((headers, rows, total));
     }
 
-    Ok((Vec::new(), Vec::new(), 0))
+    let total = all_rows.len();
+    Ok((base_headers, all_rows, total))
 }
 
 /// Reads Excel workbook bytes (e.g. extracted from a .zip / .gz / .zst stream) via a temp file.

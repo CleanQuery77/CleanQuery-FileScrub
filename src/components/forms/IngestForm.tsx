@@ -529,7 +529,7 @@ export const IngestForm: React.FC<IngestFormProps> = ({
           <div className="min-w-0">
             <div className="font-medium text-slate-900 truncate">
               {progress.status === 'idle' && 'Ingestion Progress — Ready (waiting for file selection)'}
-              {progress.status === 'reading' && `Streaming ${progress.fileName}...`}
+              {progress.status === 'reading' && (progress.stage || `Streaming ${progress.fileName}...`)}
               {progress.status === 'completed' && `Loaded ${progress.fileName} (cached for all MDI forms)`}
               {progress.status === 'metadata_only' && `Header inspected for ${progress.fileName}`}
               {progress.status === 'cancelled' && `Cancelled reading ${progress.fileName}`}
@@ -553,21 +553,23 @@ export const IngestForm: React.FC<IngestFormProps> = ({
                 )}
             </div>
           </div>
-          {isBusy && (
-            <button
-              type="button"
-              onClick={onCancelIngest}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-red-700 border border-red-200 rounded-md hover:bg-red-50 shrink-0"
-            >
-              <XCircle className="w-3.5 h-3.5" />
-              Cancel
-            </button>
-          )}
-          {progress.status !== 'idle' && !isBusy && (
-            <span className="font-mono text-[12px] font-semibold text-[#047857] shrink-0">
-              {Math.min(100, Math.round(progress.percent))}%
-            </span>
-          )}
+          <div className="flex items-center gap-2 shrink-0">
+            {progress.status !== 'idle' && (
+              <span className="font-mono text-[12px] font-semibold text-[#047857]">
+                {Math.min(100, Math.round(progress.percent))}%
+              </span>
+            )}
+            {isBusy && (
+              <button
+                type="button"
+                onClick={onCancelIngest}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-red-700 border border-red-200 rounded-md hover:bg-red-50"
+              >
+                <XCircle className="w-3.5 h-3.5" />
+                Cancel
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="w-full h-2.5 bg-slate-100 border border-slate-200 rounded overflow-hidden">
@@ -583,7 +585,7 @@ export const IngestForm: React.FC<IngestFormProps> = ({
                 ? 'bg-[#10B981]'
                 : 'bg-[#047857]'
             }`}
-            style={{ width: `${progress.status === 'idle' ? 0 : Math.min(100, Math.max(progress.status === 'reading' ? 6 : 0, progress.percent))}%` }}
+            style={{ width: `${progress.status === 'idle' ? 0 : Math.min(100, Math.max(progress.status === 'reading' ? 2 : 0, progress.percent))}%` }}
           />
         </div>
 

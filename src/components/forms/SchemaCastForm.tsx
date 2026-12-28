@@ -1,6 +1,12 @@
 import React, { useState } from 'react';
-import { CastApplyProgress, DataType, FileSession, OnCastFailure, RoundingMode, TypeCastRule } from '../../types';
-import { applyCastToCell, getLossyCastWarning } from '../../engine/fileEngine';
+import { CastApplyProgress, DataType, DateFormatOption, FileSession, OnCastFailure, RoundingMode, TypeCastRule } from '../../types';
+import {
+  getDefaultValueHint,
+  getLossyCastWarning,
+  previewCastCell,
+  validateAllRuleDefaults,
+  validateDefaultValueForRule,
+} from '../../engine/fileEngine';
 
 interface SchemaCastFormProps {
   session: FileSession | null;
@@ -42,6 +48,17 @@ const ROUNDING_MODES: Array<{ value: RoundingMode; label: string }> = [
   { value: 'ceil', label: 'Ceiling up (42.1 → 43)' },
 ];
 
+const DATE_FORMATS: Array<{ value: DateFormatOption; label: string }> = [
+  { value: 'auto', label: 'Auto (Accept & keep preferred default date format)' },
+  { value: 'YYYY-MM-DD', label: 'YYYY-MM-DD (e.g. 2026-01-15)' },
+  { value: 'MM/DD/YYYY', label: 'MM/DD/YYYY (e.g. 01/15/2026)' },
+  { value: 'DD/MM/YYYY', label: 'DD/MM/YYYY (e.g. 15/01/2026)' },
+  { value: 'DD-MM-YYYY', label: 'DD-MM-YYYY (e.g. 15-01-2026)' },
+  { value: 'MM-DD-YYYY', label: 'MM-DD-YYYY (e.g. 01-15-2026)' },
+  { value: 'YYYY/MM/DD', label: 'YYYY/MM/DD (e.g. 2026/01/15)' },
+  { value: 'DD MMM YYYY', label: 'DD MMM YYYY (e.g. 15 Jan 2026)' },
+];
+
 export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
   session,
   castRules,
@@ -73,12 +90,17 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
   const activeRule = castRules.find((r) => r.column === activeCol);
   const colIdx = activeRule ? session.headers.indexOf(activeRule.column) : -1;
   const activeLossy = activeRule ? getLossyCastWarning(activeRule.sourceType, activeRule.targetType) : { lossy: false };
+  const needsDefault = Boolean(activeRule && (activeRule.fillBlanks || activeRule.onFailure === 'default_value'));
+  const activeDefaultCheck = activeRule && needsDefault
+    ? validateDefaultValueForRule(activeRule.defaultValue ?? '', activeRule)
+    : null;
+  const allDefaultIssues = validateAllRuleDefaults(castRules);
 
   const previewRows =
     activeRule && colIdx >= 0
       ? session.rows.slice(0, 8).map((row, idx) => {
           const raw = row[colIdx] ?? '';
-          return { rowNum: idx + 2, raw, result: applyCastToCell(raw, activeRule) };
+          return { rowNum: idx + 2, raw, result: previewCastCell(raw, activeRule) };
         })
       : [];
 
@@ -142,10 +164,10 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              disabled={isRunning}
+              disabled={isRunning || allDefaultIssues.length > 0}
               onClick={onApplyCastRules}
               className={`font-semibold rounded-md border transition-colors whitespace-nowrap ${
-                isRunning
+                isRunning || allDefaultIssues.length > 0
                   ? 'bg-slate-200 text-slate-500 border-slate-300 cursor-not-allowed'
                   : 'bg-[#047857] hover:bg-[#10B981] text-white border-[#065f46]'
               }`}
@@ -163,6 +185,12 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
             )}
           </div>
         </div>
+
+        {allDefaultIssues.length > 0 && (
+          <div className="px-2.5 py-1.5 bg-red-50 border border-red-200 rounded text-[12px] text-red-800">
+            Fix invalid default value on <strong>{allDefaultIssues[0].column}</strong> ({allDefaultIssues[0].targetType}): {allDefaultIssues[0].error}
+          </div>
+        )}
 
         {rulesDirtyAfterApply && castProgress && castProgress.status !== 'running' && (
           <div className="px-2.5 py-1.5 bg-amber-50 border border-amber-200 rounded text-[12px] text-amber-900">
@@ -187,7 +215,7 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
               </div>
             </div>
 
-            <div className="w-full h-3 bg-slate-200 rounded-full overflow-hidden border border-slate-300">
+            <div className="relative w-full h-6 bg-slate-200 rounded-md overflow-hidden border border-slate-300 shadow-inner">
               <div
                 className={`h-full transition-all duration-150 ${
                   castProgress.status === 'aborted' || castProgress.status === 'error'
@@ -198,6 +226,10 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
                 }`}
                 style={{ width: `${Math.min(100, Math.max(0, castProgress.percent))}%` }}
               />
+              <div className="absolute inset-0 flex items-center justify-center text-[12.5px] font-bold text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.85)] tracking-wide pointer-events-none">
+                {Math.round(castProgress.percent)}% — Batch {castProgress.currentBatch}/{castProgress.totalBatches}
+                {castProgress.activeColumn ? ` · Col: ${castProgress.activeColumn}` : ''}
+              </div>
             </div>
 
             <div className="text-[12px] text-slate-800">{castProgress.detail}</div>
@@ -296,6 +328,7 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
                 <th className="py-2 pr-2 font-medium">Detected</th>
                 <th className="py-2 pr-2 font-medium">Target Type</th>
                 <th className="py-2 pr-2 font-medium">On Failure</th>
+                <th className="py-2 pr-2 font-medium">Fill Blanks</th>
                 <th className="py-2 pr-2 font-medium text-center">Collapse Spaces</th>
               </tr>
             </thead>
@@ -303,6 +336,8 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
               {castRules.map((rule) => {
                 const isSel = rule.column === activeCol;
                 const lossy = getLossyCastWarning(rule.sourceType, rule.targetType).lossy;
+                const rowNeedsDef = Boolean(rule.fillBlanks || rule.onFailure === 'default_value');
+                const rowDefCheck = rowNeedsDef ? validateDefaultValueForRule(rule.defaultValue ?? '', rule) : null;
                 return (
                   <tr
                     key={rule.column}
@@ -345,6 +380,28 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
                           <option key={p.value} value={p.value}>{p.label}</option>
                         ))}
                       </select>
+                    </td>
+                    <td className="py-2 pr-2" onClick={(e) => { e.stopPropagation(); setSelectedCol(rule.column); }}>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(rule.fillBlanks)}
+                          aria-label={`Fill blank rows in ${rule.column}`}
+                          title="Fill empty / blank cells with a validated default value"
+                          onChange={(e) => onUpdateCastRule(rule.column, { fillBlanks: e.target.checked })}
+                          className="rounded border-slate-300 accent-[#047857] w-4 h-4 cursor-pointer shrink-0"
+                        />
+                        {rowNeedsDef && (
+                          <span
+                            className={`font-mono text-[11px] truncate max-w-[90px] ${
+                              rowDefCheck?.ok ? 'text-[#065f46] font-medium' : 'text-red-700 font-semibold'
+                            }`}
+                            title={rowDefCheck?.ok ? rowDefCheck.normalized : rowDefCheck?.error}
+                          >
+                            {rowDefCheck?.ok ? rowDefCheck.normalized : 'set value!'}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="py-2 pr-2 text-center" onClick={(e) => e.stopPropagation()}>
                       <input
@@ -434,17 +491,69 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
                 <span>Remove extra spaces (double, triple+ → single space)</span>
               </label>
 
-              {activeRule.onFailure === 'default_value' && (
-                <label className="block">
-                  <span className="text-slate-600">Default Fallback Value</span>
+              <div className="p-2.5 bg-emerald-50/50 border border-[#10B981]/50 rounded-md space-y-2">
+                <label className="flex items-center gap-2 cursor-pointer font-medium text-slate-900">
                   <input
-                    type="text"
-                    value={activeRule.defaultValue}
-                    onChange={(e) => onUpdateCastRule(activeRule.column, { defaultValue: e.target.value })}
-                    className="mt-1 w-full px-2 py-1.5 border border-slate-300 rounded font-mono"
+                    type="checkbox"
+                    checked={Boolean(activeRule.fillBlanks)}
+                    onChange={(e) => onUpdateCastRule(activeRule.column, { fillBlanks: e.target.checked })}
+                    className="rounded border-slate-300 accent-[#047857]"
                   />
+                  <span>Fill blank / empty rows with a default value</span>
                 </label>
-              )}
+
+                {needsDefault && (
+                  <label className="block space-y-1">
+                    <span className="text-slate-700 font-medium block">
+                      Default Value ({activeRule.targetType})
+                    </span>
+                    <span className="text-[11px] text-slate-500 block">
+                      {getDefaultValueHint(activeRule.targetType, activeRule.dateFormat)}
+                    </span>
+                    <input
+                      type="text"
+                      inputMode={
+                        activeRule.targetType === 'Int64'
+                          ? 'numeric'
+                          : activeRule.targetType === 'Float64' || activeRule.targetType === 'Decimal'
+                          ? 'decimal'
+                          : 'text'
+                      }
+                      value={activeRule.defaultValue}
+                      onChange={(e) => onUpdateCastRule(activeRule.column, { defaultValue: e.target.value })}
+                      placeholder={
+                        activeRule.targetType === 'Int64'
+                          ? '0'
+                          : activeRule.targetType === 'Float64' || activeRule.targetType === 'Decimal'
+                          ? '0.00 or 10'
+                          : activeRule.targetType === 'Date'
+                          ? '2026-01-15 or 01/15/2026'
+                          : activeRule.targetType === 'Timestamp'
+                          ? '2026-01-15 00:00:00'
+                          : activeRule.targetType === 'Boolean'
+                          ? 'false'
+                          : 'UNKNOWN'
+                      }
+                      className={`w-full px-2 py-1.5 border rounded font-mono bg-white ${
+                        activeDefaultCheck && !activeDefaultCheck.ok
+                          ? 'border-red-400 focus:outline-red-500'
+                          : 'border-slate-300'
+                      }`}
+                    />
+                    {activeDefaultCheck && (
+                      <div
+                        className={`text-[11px] ${
+                          activeDefaultCheck.ok ? 'text-[#065f46]' : 'text-red-700 font-medium'
+                        }`}
+                      >
+                        {activeDefaultCheck.ok
+                          ? `Valid ${activeRule.targetType} default → "${activeDefaultCheck.normalized}"`
+                          : activeDefaultCheck.error}
+                      </div>
+                    )}
+                  </label>
+                )}
+              </div>
 
               {(activeRule.targetType === 'Int64' || activeRule.targetType === 'Float64' || activeRule.targetType === 'Decimal') && (
                 <div className="space-y-2 pt-2 border-t border-slate-100">
@@ -594,16 +703,15 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
 
               {(activeRule.targetType === 'Date' || activeRule.targetType === 'Timestamp') && (
                 <div className="space-y-2 pt-2 border-t border-slate-100">
-                  <div className="font-medium text-slate-800">Date Parse Format</div>
+                  <div className="font-medium text-slate-800">Preferred Date Format</div>
                   <select
                     value={activeRule.dateFormat}
                     onChange={(e) => onUpdateCastRule(activeRule.column, { dateFormat: e.target.value as TypeCastRule['dateFormat'] })}
                     className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white font-mono"
                   >
-                    <option value="auto">Auto (ISO / US / EU)</option>
-                    <option value="YYYY-MM-DD">YYYY-MM-DD</option>
-                    <option value="MM/DD/YYYY">MM/DD/YYYY</option>
-                    <option value="DD/MM/YYYY">DD/MM/YYYY</option>
+                    {DATE_FORMATS.map((f) => (
+                      <option key={f.value} value={f.value}>{f.label}</option>
+                    ))}
                   </select>
                 </div>
               )}
@@ -622,6 +730,8 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
                       className={`col-span-5 truncate ${
                         !p.result.ok
                           ? 'text-red-700'
+                          : p.result.blankFilled || p.result.defaulted
+                          ? 'text-[#047857] font-medium'
                           : p.result.lossy
                           ? 'text-amber-700 font-medium'
                           : 'text-slate-900 font-medium'
@@ -630,6 +740,8 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
                       {p.result.ok ? (
                         <>
                           {p.result.value || '∅'}
+                          {p.result.blankFilled && <span className="font-sans text-[10px] ml-1">(blank filled)</span>}
+                          {!p.result.blankFilled && p.result.defaulted && <span className="font-sans text-[10px] ml-1">(default)</span>}
                           {p.result.lossy && <span className="font-sans text-[10px] ml-1">(lossy)</span>}
                         </>
                       ) : (

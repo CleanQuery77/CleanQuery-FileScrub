@@ -13,7 +13,8 @@ cleanquery-formats = { path = "../cleanquery-formats" }
 regex.workspace = true
 serde.workspace = true
 `,
-    'crates/cleanquery-rules/src/lib.rs': `use chrono::{NaiveDate, NaiveDateTime};
+    'crates/cleanquery-rules/src/lib.rs': `#![allow(unused_imports, unused_variables, dead_code)]
+use chrono::{NaiveDate, NaiveDateTime};
 use cleanquery_core::{
     CastSummary, CustomValidationRule, DataType, DedupPolicy, OnCastFailure, RoundingMode,
     RuleTemplate, TypeCastRule, ValidationRuleType,
@@ -294,7 +295,102 @@ pub struct CastCellOutcome {
     pub ok: bool,
     pub value: String,
     pub lossy: bool,
+    pub blank_filled: bool,
     pub reason: String,
+}
+
+pub fn format_date_with_pref(date: NaiveDate, pref: &str) -> String {
+    match pref {
+        "MM/DD/YYYY" => date.format("%m/%d/%Y").to_string(),
+        "DD/MM/YYYY" => date.format("%d/%m/%Y").to_string(),
+        "DD-MM-YYYY" => date.format("%d-%m-%Y").to_string(),
+        "MM-DD-YYYY" => date.format("%m-%d-%Y").to_string(),
+        "YYYY/MM/DD" => date.format("%Y/%m/%d").to_string(),
+        "DD MMM YYYY" => date.format("%d %b %Y").to_string(),
+        "YYYY-MM-DD" | "auto" | _ => date.format("%Y-%m-%d").to_string(),
+    }
+}
+
+pub fn parse_flexible_date(val: &str, pref: &str) -> Result<NaiveDate, String> {
+    let s = val.trim();
+    if s.is_empty() {
+        return Err("Date is empty".to_string());
+    }
+    if s.contains(':') {
+        return Err("Date contains time-of-day component".to_string());
+    }
+
+    let formats = match pref {
+        "MM/DD/YYYY" => vec!["%m/%d/%Y", "%m-%d-%Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d %b %Y"],
+        "DD/MM/YYYY" => vec!["%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%m/%d/%Y", "%m-%d-%Y", "%Y/%m/%d", "%d %b %Y"],
+        "DD-MM-YYYY" => vec!["%d-%m-%Y", "%d/%m/%Y", "%Y-%m-%d", "%m-%d-%Y", "%m/%d/%Y", "%Y/%m/%d", "%d %b %Y"],
+        "MM-DD-YYYY" => vec!["%m-%d-%Y", "%m/%d/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%d %b %Y"],
+        "YYYY/MM/DD" => vec!["%Y/%m/%d", "%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y", "%d %b %Y"],
+        "DD MMM YYYY" => vec!["%d %b %Y", "%d %B %Y", "%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y"],
+        _ => vec!["%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y", "%m-%d-%Y", "%Y/%m/%d", "%d %b %Y"],
+    };
+
+    for fmt in formats {
+        if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
+            return Ok(d);
+        }
+    }
+    Err(format!("Could not parse '{s}' as a valid calendar date"))
+}
+
+pub fn validate_and_normalize_default(raw: &str, rule: &TypeCastRule) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("Default value for {:?} cannot be empty", rule.target_type));
+    }
+    match rule.target_type {
+        DataType::Int64 => {
+            match trimmed.parse::<i64>() {
+                Ok(n) => Ok(n.to_string()),
+                Err(_) => Err(format!("'{trimmed}' is not a whole integer. Int64 requires a whole number (e.g. 0, -1, 42).")),
+            }
+        }
+        DataType::Float64 | DataType::Decimal => {
+            match trimmed.parse::<f64>() {
+                Ok(n) => {
+                    if !n.is_finite() {
+                        Err(format!("'{trimmed}' is not a finite number."))
+                    } else if rule.decimal_places > 0 {
+                        Ok(format!("{n:.prec$}", prec = rule.decimal_places))
+                    } else {
+                        Ok(trimmed.to_string())
+                    }
+                }
+                Err(_) => Err(format!("'{trimmed}' is not numeric. {:?} requires a whole number or decimal (e.g. 0, 10, 12.50).", rule.target_type)),
+            }
+        }
+        DataType::Date => {
+            let parsed = parse_flexible_date(trimmed, &rule.date_format)?;
+            Ok(format_date_with_pref(parsed, &rule.date_format))
+        }
+        DataType::Timestamp => {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+                Ok(dt.to_rfc3339())
+            } else if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+                Ok(format!("{}Z", dt.format("%Y-%m-%dT%H:%M:%S")))
+            } else {
+                Err(format!("'{trimmed}' is not a valid timestamp (e.g. 2026-01-15 00:00:00 or ISO 8601)."))
+            }
+        }
+        DataType::Boolean => {
+            let low = trimmed.to_lowercase();
+            let trues: Vec<String> = rule.true_tokens.split(',').map(|s| s.trim().to_lowercase()).collect();
+            let falses: Vec<String> = rule.false_tokens.split(',').map(|s| s.trim().to_lowercase()).collect();
+            if low == "true" || trues.contains(&low) {
+                Ok("true".to_string())
+            } else if low == "false" || falses.contains(&low) {
+                Ok("false".to_string())
+            } else {
+                Err(format!("'{trimmed}' is not a valid boolean (use true/false or configured tokens: {} / {})", rule.true_tokens, rule.false_tokens))
+            }
+        }
+        DataType::String => Ok(raw.to_string()),
+    }
 }
 
 fn apply_value_map(val: &str, value_map: &str) -> String {
@@ -334,8 +430,50 @@ pub fn apply_cast_to_cell(raw: &str, rule: &TypeCastRule) -> CastCellOutcome {
         val = collapse_multi_spaces(&val);
     }
     val = apply_value_map(&val, &rule.value_map);
-    if val.is_empty() {
-        return CastCellOutcome { ok: true, value: String::new(), lossy: false, reason: String::new() };
+
+    let is_blank = val.trim().is_empty()
+        || (rule.target_type != DataType::String
+            && matches!(val.to_lowercase().as_str(), "null" | "n/a" | "na" | "none"));
+
+    if is_blank {
+        if rule.fill_blanks {
+            match validate_and_normalize_default(&rule.default_value, rule) {
+                Ok(norm) => {
+                    return CastCellOutcome {
+                        ok: true,
+                        value: norm,
+                        lossy: false,
+                        blank_filled: true,
+                        reason: String::new(),
+                    };
+                }
+                Err(e) => {
+                    return CastCellOutcome {
+                        ok: false,
+                        value: raw.to_string(),
+                        lossy: false,
+                        blank_filled: false,
+                        reason: format!("Invalid blank default: {e}"),
+                    };
+                }
+            }
+        }
+        if rule.target_type == DataType::String && val.trim().is_empty() {
+            return CastCellOutcome {
+                ok: true,
+                value: String::new(),
+                lossy: false,
+                blank_filled: false,
+                reason: String::new(),
+            };
+        }
+        return CastCellOutcome {
+            ok: false,
+            value: String::new(),
+            lossy: false,
+            blank_filled: false,
+            reason: "Null/empty token".to_string(),
+        };
     }
 
     match rule.target_type {
@@ -359,9 +497,9 @@ pub fn apply_cast_to_cell(raw: &str, rule: &TypeCastRule) -> CastCellOutcome {
                         RoundingMode::Ceil => num.ceil() as i64,
                         RoundingMode::Truncate => num.trunc() as i64,
                     };
-                    CastCellOutcome { ok: true, value: int_val.to_string(), lossy, reason: String::new() }
+                    CastCellOutcome { ok: true, value: int_val.to_string(), lossy, blank_filled: false, reason: String::new() }
                 }
-                Err(_) => CastCellOutcome { ok: false, value: val, lossy: false, reason: "Invalid integer".to_string() },
+                Err(_) => CastCellOutcome { ok: false, value: val, lossy: false, blank_filled: false, reason: "Invalid integer".to_string() },
             }
         }
         DataType::Float64 | DataType::Decimal => {
@@ -386,10 +524,11 @@ pub fn apply_cast_to_cell(raw: &str, rule: &TypeCastRule) -> CastCellOutcome {
                         ok: true,
                         value: format!("{num:.prec$}", prec = rule.decimal_places),
                         lossy: false,
+                        blank_filled: false,
                         reason: String::new(),
                     }
                 }
-                Err(_) => CastCellOutcome { ok: false, value: val, lossy: false, reason: "Invalid float".to_string() },
+                Err(_) => CastCellOutcome { ok: false, value: val, lossy: false, blank_filled: false, reason: "Invalid float".to_string() },
             }
         }
         DataType::Boolean => {
@@ -397,38 +536,35 @@ pub fn apply_cast_to_cell(raw: &str, rule: &TypeCastRule) -> CastCellOutcome {
             let trues: Vec<String> = rule.true_tokens.split(',').map(|s| s.trim().to_lowercase()).collect();
             let falses: Vec<String> = rule.false_tokens.split(',').map(|s| s.trim().to_lowercase()).collect();
             if trues.contains(&low) {
-                CastCellOutcome { ok: true, value: "true".to_string(), lossy: false, reason: String::new() }
+                CastCellOutcome { ok: true, value: "true".to_string(), lossy: false, blank_filled: false, reason: String::new() }
             } else if falses.contains(&low) {
-                CastCellOutcome { ok: true, value: "false".to_string(), lossy: false, reason: String::new() }
+                CastCellOutcome { ok: true, value: "false".to_string(), lossy: false, blank_filled: false, reason: String::new() }
             } else {
-                CastCellOutcome { ok: false, value: val, lossy: false, reason: "Unknown boolean token".to_string() }
+                CastCellOutcome { ok: false, value: val, lossy: false, blank_filled: false, reason: "Unknown boolean token".to_string() }
             }
         }
         DataType::Date => {
-            if let Ok(d) = NaiveDate::parse_from_str(&val, "%Y-%m-%d") {
-                return CastCellOutcome { ok: true, value: d.format("%Y-%m-%d").to_string(), lossy: false, reason: String::new() };
-            }
-            if let Ok(d) = NaiveDate::parse_from_str(&val, "%m/%d/%Y") {
-                return CastCellOutcome { ok: true, value: d.format("%Y-%m-%d").to_string(), lossy: false, reason: String::new() };
-            }
-            if let Ok(d) = NaiveDate::parse_from_str(&val, "%d/%m/%Y") {
-                return CastCellOutcome { ok: true, value: d.format("%Y-%m-%d").to_string(), lossy: false, reason: String::new() };
+            if let Ok(d) = parse_flexible_date(&val, &rule.date_format) {
+                let out = format_date_with_pref(d, &rule.date_format);
+                return CastCellOutcome { ok: true, value: out, lossy: false, blank_filled: false, reason: String::new() };
             }
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&val) {
-                return CastCellOutcome { ok: true, value: dt.format("%Y-%m-%d").to_string(), lossy: true, reason: String::new() };
+                let out = format_date_with_pref(dt.date_naive(), &rule.date_format);
+                return CastCellOutcome { ok: true, value: out, lossy: true, blank_filled: false, reason: String::new() };
             }
             if let Ok(dt) = NaiveDateTime::parse_from_str(&val, "%Y-%m-%d %H:%M:%S") {
-                return CastCellOutcome { ok: true, value: dt.format("%Y-%m-%d").to_string(), lossy: true, reason: String::new() };
+                let out = format_date_with_pref(dt.date(), &rule.date_format);
+                return CastCellOutcome { ok: true, value: out, lossy: true, blank_filled: false, reason: String::new() };
             }
-            CastCellOutcome { ok: false, value: val, lossy: false, reason: "Unrecognized date format".to_string() }
+            CastCellOutcome { ok: false, value: val, lossy: false, blank_filled: false, reason: "Unrecognized date format".to_string() }
         }
         DataType::Timestamp => {
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&val) {
-                CastCellOutcome { ok: true, value: dt.to_rfc3339(), lossy: false, reason: String::new() }
+                CastCellOutcome { ok: true, value: dt.to_rfc3339(), lossy: false, blank_filled: false, reason: String::new() }
             } else if let Ok(dt) = NaiveDateTime::parse_from_str(&val, "%Y-%m-%d %H:%M:%S") {
-                CastCellOutcome { ok: true, value: format!("{}Z", dt.format("%Y-%m-%dT%H:%M:%S")), lossy: false, reason: String::new() }
+                CastCellOutcome { ok: true, value: format!("{}Z", dt.format("%Y-%m-%dT%H:%M:%S")), lossy: false, blank_filled: false, reason: String::new() }
             } else {
-                CastCellOutcome { ok: false, value: val, lossy: false, reason: "Invalid timestamp".to_string() }
+                CastCellOutcome { ok: false, value: val, lossy: false, blank_filled: false, reason: "Invalid timestamp".to_string() }
             }
         }
         DataType::String => {
@@ -439,17 +575,19 @@ pub fn apply_cast_to_cell(raw: &str, rule: &TypeCastRule) -> CastCellOutcome {
             if !rule.prefix.is_empty() || !rule.suffix.is_empty() {
                 out = format!("{}{}{}", rule.prefix, out, rule.suffix);
             }
-            CastCellOutcome { ok: true, value: out, lossy: false, reason: String::new() }
+            CastCellOutcome { ok: true, value: out, lossy: false, blank_filled: false, reason: String::new() }
         }
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct RejectedRow {
     pub row_num: usize,
     pub reason: String,
     pub row: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
 pub struct TransformOutput {
     pub clean_rows: Vec<Vec<String>>,
     pub rejected_rows: Vec<RejectedRow>,
@@ -502,7 +640,20 @@ pub fn execute_transform(
     let mut aborted_at_row = None;
     let mut abort_reason = None;
 
+    for r in cast_rules {
+        if r.enabled && (r.fill_blanks || r.on_failure == OnCastFailure::DefaultValue) {
+            if let Err(e) = validate_and_normalize_default(&r.default_value, r) {
+                aborted_at_row = Some(1);
+                abort_reason = Some(format!("Column '{}' has invalid default value: {e}", r.column));
+                break;
+            }
+        }
+    }
+
     for (r_idx, row) in dataset.rows.iter().enumerate() {
+        if aborted_at_row.is_some() {
+            break;
+        }
         let row_num = r_idx + 2;
 
         if dedup_policy != DedupPolicy::None && !pk_idxs.is_empty() {
@@ -535,6 +686,9 @@ pub fn execute_transform(
             let raw = row.get(ci).map(|s| s.as_str()).unwrap_or("");
             let res = apply_cast_to_cell(raw, rule);
             if res.ok {
+                if res.blank_filled {
+                    defaulted_cells += 1;
+                }
                 if res.lossy {
                     lossy_conversions += 1;
                     *lossy_by_column.entry(rule.column.clone()).or_insert(0) += 1;
@@ -555,8 +709,17 @@ pub fn execute_transform(
                         if let Some(slot) = out_row.get_mut(ci) { *slot = String::new(); }
                     }
                     OnCastFailure::DefaultValue => {
-                        defaulted_cells += 1;
-                        if let Some(slot) = out_row.get_mut(ci) { *slot = rule.default_value.clone(); }
+                        match validate_and_normalize_default(&rule.default_value, rule) {
+                            Ok(norm) => {
+                                defaulted_cells += 1;
+                                if let Some(slot) = out_row.get_mut(ci) { *slot = norm; }
+                            }
+                            Err(e) => {
+                                aborted_at_row = Some(row_num);
+                                abort_reason = Some(format!("Column '{}' invalid default: {e}", rule.column));
+                                break;
+                            }
+                        }
                     }
                     OnCastFailure::RejectRow => {
                         reject_reason = Some(format!("Column '{}': {}", rule.column, res.reason));
@@ -735,7 +898,20 @@ where
     let mut abort_reason = None;
     let mut was_cancelled = false;
 
+    for r in cast_rules {
+        if r.enabled && (r.fill_blanks || r.on_failure == OnCastFailure::DefaultValue) {
+            if let Err(e) = validate_and_normalize_default(&r.default_value, r) {
+                aborted_at_row = Some(1);
+                abort_reason = Some(format!("Column '{}' has invalid default value: {e}", r.column));
+                break;
+            }
+        }
+    }
+
     for batch_idx in 0..total_batches {
+        if aborted_at_row.is_some() {
+            break;
+        }
         if cancel_flag.load(Ordering::Relaxed) {
             was_cancelled = true;
             let processed = (batch_idx * batch_size).min(total_rows);
@@ -809,6 +985,9 @@ where
                 let raw = row.get(ci).map(|s| s.as_str()).unwrap_or("");
                 let res = apply_cast_to_cell(raw, rule);
                 if res.ok {
+                    if res.blank_filled {
+                        defaulted_cells += 1;
+                    }
                     if res.lossy {
                         lossy_conversions += 1;
                         *lossy_by_column.entry(rule.column.clone()).or_insert(0) += 1;
@@ -829,8 +1008,17 @@ where
                             if let Some(slot) = out_row.get_mut(ci) { *slot = String::new(); }
                         }
                         OnCastFailure::DefaultValue => {
-                            defaulted_cells += 1;
-                            if let Some(slot) = out_row.get_mut(ci) { *slot = rule.default_value.clone(); }
+                            match validate_and_normalize_default(&rule.default_value, rule) {
+                                Ok(norm) => {
+                                    defaulted_cells += 1;
+                                    if let Some(slot) = out_row.get_mut(ci) { *slot = norm; }
+                                }
+                                Err(e) => {
+                                    aborted_at_row = Some(row_num);
+                                    abort_reason = Some(format!("Column '{}' invalid default: {e}", rule.column));
+                                    break;
+                                }
+                            }
                         }
                         OnCastFailure::RejectRow => {
                             reject_reason = Some(format!("Column '{}': {}", rule.column, res.reason));
@@ -1032,14 +1220,33 @@ use cleanquery_core::{
 };
 use cleanquery_formats::{load_dataset, LoadedDataset};
 use cleanquery_rules::{
-    execute_transform, run_custom_rules, run_pk_check, PkCheckResult, RuleCheckResult,
+    execute_transform_with_progress, run_custom_rules, run_pk_check, PkCheckResult,
+    RuleCheckResult, TransformOutput,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct ExportProgressUpdate {
+    pub running: bool,
+    pub cancelled: bool,
+    pub failed: bool,
+    pub stage: String,
+    pub detail: String,
+    pub percent: f32,
+    pub rows_written: usize,
+    pub total_rows: usize,
+    pub bytes_written: u64,
+    pub elapsed_ms: u64,
+    pub eta_ms: Option<u64>,
+    pub rows_per_sec: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportArtifacts {
@@ -1164,38 +1371,29 @@ pub fn build_default_cast_rules(ds: &LoadedDataset) -> Vec<TypeCastRule> {
         .collect()
 }
 
-pub fn run_pipeline(
-    file_path: &Path,
+/// Exports an already-loaded dataset (reusing cached_transform if provided) using streaming
+/// 1 MB buffered disk writers and incremental SHA-256 without duplicating dataset memory.
+pub fn export_loaded_dataset_streaming<F>(
+    ds: &LoadedDataset,
     cfg: &RuntimeConfig,
     audit_sink: Arc<dyn AuditSink>,
     template: Option<&RuleTemplate>,
+    cached_transform: Option<&TransformOutput>,
+    pk_result: Option<PkCheckResult>,
+    rule_results: Vec<RuleCheckResult>,
     out_dir: &Path,
     output_format: &str,
     force_allow_lossy: bool,
-) -> Result<PipelineResult, CleanQueryError> {
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> Result<PipelineResult, CleanQueryError>
+where
+    F: FnMut(ExportProgressUpdate),
+{
+    let start = Instant::now();
     let log = FormAudit::new(audit_sink.clone(), "CleanQueryEngine");
-    let meta = fs::metadata(file_path).map_err(|source| CleanQueryError::Io {
-        context: format!("stating {}", file_path.display()),
-        source,
-    })?;
-    let max_bytes = cfg.max_file_size_mb * 1024 * 1024;
-    if meta.len() > max_bytes {
-        log.error(ErrorCode::CfgFileTooLarge, format!("File exceeds configured {} MB guard.", cfg.max_file_size_mb));
-        return Err(CleanQueryError::domain(
-            ErrorCode::CfgFileTooLarge,
-            "IngestEngine",
-            format!("File size {} bytes exceeds max_file_size_mb ({} MB).", meta.len(), cfg.max_file_size_mb),
-            false,
-        ));
-    }
 
-    let ds = load_dataset(file_path)?;
-    log.info(format!(
-        "Loaded '{}' ({} bytes, {} rows x {} cols, SHA-256 {}...).",
-        ds.file_name, ds.file_size_bytes, ds.total_rows, ds.headers.len(), &ds.sha256[..16]
-    ));
-
-    let default_rules = build_default_cast_rules(&ds);
+    let default_rules = build_default_cast_rules(ds);
     let cast_rules: Vec<TypeCastRule> = if let Some(tpl) = template {
         default_rules
             .into_iter()
@@ -1218,13 +1416,74 @@ pub fn run_pipeline(
     let dedup_policy = template.map(|t| t.dedup_policy).unwrap_or(DedupPolicy::None);
     let custom_rules = template.map(|t| t.custom_rules.clone()).unwrap_or_default();
 
-    let pk_result = if !pk_cols.is_empty() && !ds.rows.is_empty() {
-        Some(run_pk_check(&ds, &pk_cols))
+    let owned_transform;
+    let transform: &TransformOutput = if let Some(cached) = cached_transform {
+        on_progress(ExportProgressUpdate {
+            running: true,
+            cancelled: false,
+            failed: false,
+            stage: "Stage 1/3 - Reusing Cached Schema & Cast Result".to_string(),
+            detail: format!("Skipping redundant transform — {} clean rows ready.", cached.summary.clean_rows),
+            percent: 0.10,
+            rows_written: 0,
+            total_rows: cached.clean_rows.len(),
+            bytes_written: 0,
+            elapsed_ms: start.elapsed().as_millis().max(1) as u64,
+            eta_ms: None,
+            rows_per_sec: 0,
+        });
+        cached
     } else {
-        None
+        on_progress(ExportProgressUpdate {
+            running: true,
+            cancelled: false,
+            failed: false,
+            stage: "Stage 1/3 - Applying Schema & Type Cast Rules".to_string(),
+            detail: format!("Preparing {} rows before streaming export...", ds.total_rows),
+            percent: 0.04,
+            rows_written: 0,
+            total_rows: ds.total_rows,
+            bytes_written: 0,
+            elapsed_ms: start.elapsed().as_millis().max(1) as u64,
+            eta_ms: None,
+            rows_per_sec: 0,
+        });
+        owned_transform = execute_transform_with_progress(
+            ds,
+            &cast_rules,
+            cfg.strict_mode,
+            &pk_cols,
+            dedup_policy,
+            force_allow_lossy,
+            cfg.max_ram_mb as usize,
+            cancel_flag,
+            |u| {
+                on_progress(ExportProgressUpdate {
+                    running: true,
+                    cancelled: u.cancelled,
+                    failed: u.aborted,
+                    stage: format!("Stage 1/3 - {}", u.stage),
+                    detail: u.detail,
+                    percent: (u.percent * 0.35).min(0.35),
+                    rows_written: u.rows_processed,
+                    total_rows: u.total_rows,
+                    bytes_written: 0,
+                    elapsed_ms: start.elapsed().as_millis().max(1) as u64,
+                    eta_ms: u.eta_ms,
+                    rows_per_sec: u.rows_per_sec,
+                });
+            },
+        );
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(CleanQueryError::domain(
+                ErrorCode::ExportWriteFailed,
+                "ExportCleaned",
+                "Export cancelled by operator.".to_string(),
+                false,
+            ));
+        }
+        &owned_transform
     };
-    let rule_results = run_custom_rules(&ds, &custom_rules);
-    let transform = execute_transform(&ds, &cast_rules, cfg.strict_mode, &pk_cols, dedup_policy, force_allow_lossy);
 
     if !transform.summary.unacknowledged_lossy_columns.is_empty() {
         let cols = transform.summary.unacknowledged_lossy_columns.join(", ");
@@ -1236,6 +1495,19 @@ pub fn run_pipeline(
             true,
         ));
     }
+
+    let pk_res = pk_result.or_else(|| {
+        if !pk_cols.is_empty() && !ds.rows.is_empty() {
+            Some(run_pk_check(ds, &pk_cols))
+        } else {
+            None
+        }
+    });
+    let rule_res = if rule_results.is_empty() && !custom_rules.is_empty() {
+        run_custom_rules(ds, &custom_rules)
+    } else {
+        rule_results
+    };
 
     let stem = Path::new(&ds.file_name)
         .file_stem()
@@ -1265,15 +1537,162 @@ pub fn run_pipeline(
         source,
     })?;
 
+    let total_clean = transform.clean_rows.len();
+    let mut last_bytes_written = 0u64;
+    let stream_start = Instant::now();
+
     let (cleaned_file, cleaned_sha256) = match fmt {
+        "csv" | "json" | "jsonl" | "xml" | "fwf" | "csv.gz" | "csv.zst" => {
+            let dest = out_dir.join(format!("{stem}_cleaned.{fmt}"));
+            let (sha, bytes_w) = cleanquery_formats::writers::stream_write_text_like_file(
+                &dest,
+                fmt,
+                &ds.headers,
+                &transform.clean_rows,
+                cancel_flag,
+                |written, bytes_so_far| {
+                    last_bytes_written = bytes_so_far;
+                    let el = start.elapsed().as_millis().max(1) as u64;
+                    let st_el = stream_start.elapsed().as_millis().max(1) as u64;
+                    let rps = (written as u64 * 1000) / st_el.max(1);
+                    let eta = if written > 0 && written < total_clean {
+                        Some(((total_clean - written) as u64 * st_el) / (written as u64).max(1))
+                    } else {
+                        Some(0)
+                    };
+                    let frac = 0.35 + (written as f32 / total_clean.max(1) as f32) * 0.55;
+                    on_progress(ExportProgressUpdate {
+                        running: true,
+                        cancelled: false,
+                        failed: false,
+                        stage: format!("Stage 2/3 - Streaming {fmt} to Disk + SHA-256"),
+                        detail: format!("Writing {written}/{total_clean} clean rows ({:.1} MB flushed to .tmp)...", bytes_so_far as f64 / (1024.0 * 1024.0)),
+                        percent: frac.min(0.90),
+                        rows_written: written,
+                        total_rows: total_clean,
+                        bytes_written: bytes_so_far,
+                        elapsed_ms: el,
+                        eta_ms: eta,
+                        rows_per_sec: rps,
+                    });
+                },
+            )?;
+            last_bytes_written = bytes_w;
+            (dest, sha)
+        }
+        "parquet" => {
+            #[cfg(feature = "parquet-io")]
+            {
+                let dest = out_dir.join(format!("{stem}_cleaned.parquet"));
+                let (sha, bytes_w) = cleanquery_formats::writers::stream_write_parquet_file(
+                    &dest,
+                    &ds.headers,
+                    &transform.clean_rows,
+                    cancel_flag,
+                    |written, bytes_so_far| {
+                        let el = start.elapsed().as_millis().max(1) as u64;
+                        let st_el = stream_start.elapsed().as_millis().max(1) as u64;
+                        let rps = (written as u64 * 1000) / st_el.max(1);
+                        let frac = 0.35 + (written as f32 / total_clean.max(1) as f32) * 0.55;
+                        on_progress(ExportProgressUpdate {
+                            running: true,
+                            cancelled: false,
+                            failed: false,
+                            stage: "Stage 2/3 - Streaming Parquet Row Groups + SHA-256".to_string(),
+                            detail: format!("Wrote {written}/{total_clean} rows into Parquet row groups..."),
+                            percent: frac.min(0.90),
+                            rows_written: written,
+                            total_rows: total_clean,
+                            bytes_written: bytes_so_far,
+                            elapsed_ms: el,
+                            eta_ms: None,
+                            rows_per_sec: rps,
+                        });
+                    },
+                )?;
+                last_bytes_written = bytes_w;
+                (dest, sha)
+            }
+            #[cfg(not(feature = "parquet-io"))]
+            {
+                return Err(CleanQueryError::domain(ErrorCode::ExportWriteFailed, "Export", "Rebuild with --features parquet-io to export Parquet files.".to_string(), false));
+            }
+        }
+        "feather" => {
+            #[cfg(feature = "arrow-io")]
+            {
+                let dest = out_dir.join(format!("{stem}_cleaned.feather"));
+                let (sha, bytes_w) = cleanquery_formats::writers::stream_write_arrow_ipc_file(
+                    &dest,
+                    &ds.headers,
+                    &transform.clean_rows,
+                    cancel_flag,
+                    |written, bytes_so_far| {
+                        let el = start.elapsed().as_millis().max(1) as u64;
+                        let st_el = stream_start.elapsed().as_millis().max(1) as u64;
+                        let rps = (written as u64 * 1000) / st_el.max(1);
+                        let frac = 0.35 + (written as f32 / total_clean.max(1) as f32) * 0.55;
+                        on_progress(ExportProgressUpdate {
+                            running: true,
+                            cancelled: false,
+                            failed: false,
+                            stage: "Stage 2/3 - Streaming Arrow IPC + SHA-256".to_string(),
+                            detail: format!("Wrote {written}/{total_clean} rows into Arrow IPC batches..."),
+                            percent: frac.min(0.90),
+                            rows_written: written,
+                            total_rows: total_clean,
+                            bytes_written: bytes_so_far,
+                            elapsed_ms: el,
+                            eta_ms: None,
+                            rows_per_sec: rps,
+                        });
+                    },
+                )?;
+                last_bytes_written = bytes_w;
+                (dest, sha)
+            }
+            #[cfg(not(feature = "arrow-io"))]
+            {
+                return Err(CleanQueryError::domain(ErrorCode::ExportWriteFailed, "Export", "Rebuild with --features arrow-io to export Arrow / Feather files.".to_string(), false));
+            }
+        }
         "delta" => {
             #[cfg(feature = "parquet-io")]
             {
                 let table_dir = out_dir.join(format!("{stem}_cleaned_delta"));
-                let (log_file, pq_bytes) = cleanquery_formats::writers::write_delta_table(&table_dir, &ds.headers, &transform.clean_rows)?;
-                let mut h = Sha256::new();
-                h.update(&pq_bytes);
-                (log_file, hex::encode(h.finalize()))
+                let (log_file, sha, bytes_w) = cleanquery_formats::writers::stream_write_delta_table(
+                    &table_dir,
+                    &ds.headers,
+                    &transform.clean_rows,
+                    cancel_flag,
+                    |written, bytes_so_far| {
+                        let el = start.elapsed().as_millis().max(1) as u64;
+                        let st_el = stream_start.elapsed().as_millis().max(1) as u64;
+                        let rps = (written as u64 * 1000) / st_el.max(1);
+                        let eta = if written > 0 && written < total_clean {
+                            Some(((total_clean - written) as u64 * st_el) / (written as u64).max(1))
+                        } else {
+                            Some(0)
+                        };
+                        let frac = 0.35 + (written as f32 / total_clean.max(1) as f32) * 0.55;
+                        on_progress(ExportProgressUpdate {
+                            running: true,
+                            cancelled: false,
+                            failed: false,
+                            stage: "Stage 2/3 - Streaming Delta Lake Parquet + SHA-256".to_string(),
+                            detail: format!("Wrote {written}/{total_clean} clean rows ({:.1} MB flushed)...", bytes_so_far as f64 / (1024.0 * 1024.0)),
+                            percent: frac.min(0.90),
+                            rows_written: written,
+                            total_rows: total_clean,
+                            bytes_written: bytes_so_far,
+                            elapsed_ms: el,
+                            eta_ms: eta,
+                            rows_per_sec: rps,
+                        });
+                    },
+                )?;
+                last_bytes_written = bytes_w;
+                (log_file, sha)
             }
             #[cfg(not(feature = "parquet-io"))]
             {
@@ -1284,10 +1703,39 @@ pub fn run_pipeline(
             #[cfg(feature = "parquet-io")]
             {
                 let table_dir = out_dir.join(format!("{stem}_cleaned_iceberg"));
-                let (meta_file, pq_bytes) = cleanquery_formats::writers::write_iceberg_table(&table_dir, &ds.headers, &transform.clean_rows)?;
-                let mut h = Sha256::new();
-                h.update(&pq_bytes);
-                (meta_file, hex::encode(h.finalize()))
+                let (meta_file, sha, bytes_w) = cleanquery_formats::writers::stream_write_iceberg_table(
+                    &table_dir,
+                    &ds.headers,
+                    &transform.clean_rows,
+                    cancel_flag,
+                    |written, bytes_so_far| {
+                        let el = start.elapsed().as_millis().max(1) as u64;
+                        let st_el = stream_start.elapsed().as_millis().max(1) as u64;
+                        let rps = (written as u64 * 1000) / st_el.max(1);
+                        let eta = if written > 0 && written < total_clean {
+                            Some(((total_clean - written) as u64 * st_el) / (written as u64).max(1))
+                        } else {
+                            Some(0)
+                        };
+                        let frac = 0.35 + (written as f32 / total_clean.max(1) as f32) * 0.55;
+                        on_progress(ExportProgressUpdate {
+                            running: true,
+                            cancelled: false,
+                            failed: false,
+                            stage: "Stage 2/3 - Streaming Apache Iceberg Parquet + SHA-256".to_string(),
+                            detail: format!("Wrote {written}/{total_clean} clean rows ({:.1} MB flushed)...", bytes_so_far as f64 / (1024.0 * 1024.0)),
+                            percent: frac.min(0.90),
+                            rows_written: written,
+                            total_rows: total_clean,
+                            bytes_written: bytes_so_far,
+                            elapsed_ms: el,
+                            eta_ms: eta,
+                            rows_per_sec: rps,
+                        });
+                    },
+                )?;
+                last_bytes_written = bytes_w;
+                (meta_file, sha)
             }
             #[cfg(not(feature = "parquet-io"))]
             {
@@ -1298,13 +1746,39 @@ pub fn run_pipeline(
             #[cfg(feature = "orc-io")]
             {
                 let dest = out_dir.join(format!("{stem}_cleaned.orc"));
-                let tmp = out_dir.join(format!("{stem}_cleaned.orc.tmp"));
-                cleanquery_formats::writers::write_orc_file(&tmp, &ds.headers, &transform.clean_rows)?;
-                let bytes = fs::read(&tmp).map_err(|source| CleanQueryError::Io { context: "reading temp ORC".to_string(), source })?;
-                fs::rename(&tmp, &dest).map_err(|source| CleanQueryError::Io { context: "renaming ORC output".to_string(), source })?;
-                let mut h = Sha256::new();
-                h.update(&bytes);
-                (dest, hex::encode(h.finalize()))
+                let (sha, bytes_w) = cleanquery_formats::writers::stream_write_orc_file(
+                    &dest,
+                    &ds.headers,
+                    &transform.clean_rows,
+                    cancel_flag,
+                    |written, bytes_so_far| {
+                        let el = start.elapsed().as_millis().max(1) as u64;
+                        let st_el = stream_start.elapsed().as_millis().max(1) as u64;
+                        let rps = (written as u64 * 1000) / st_el.max(1);
+                        let eta = if written > 0 && written < total_clean {
+                            Some(((total_clean - written) as u64 * st_el) / (written as u64).max(1))
+                        } else {
+                            Some(0)
+                        };
+                        let frac = 0.35 + (written as f32 / total_clean.max(1) as f32) * 0.55;
+                        on_progress(ExportProgressUpdate {
+                            running: true,
+                            cancelled: false,
+                            failed: false,
+                            stage: "Stage 2/3 - Streaming Apache ORC Batches + SHA-256".to_string(),
+                            detail: format!("Wrote {written}/{total_clean} clean rows ({:.1} MB flushed)...", bytes_so_far as f64 / (1024.0 * 1024.0)),
+                            percent: frac.min(0.90),
+                            rows_written: written,
+                            total_rows: total_clean,
+                            bytes_written: bytes_so_far,
+                            elapsed_ms: el,
+                            eta_ms: eta,
+                            rows_per_sec: rps,
+                        });
+                    },
+                )?;
+                last_bytes_written = bytes_w;
+                (dest, sha)
             }
             #[cfg(not(feature = "orc-io"))]
             {
@@ -1315,65 +1789,151 @@ pub fn run_pipeline(
             #[cfg(feature = "sqlite-io")]
             {
                 let dest = out_dir.join(format!("{stem}_cleaned.sqlite"));
-                let tmp = out_dir.join(format!("{stem}_cleaned.sqlite.tmp"));
-                cleanquery_formats::writers::write_sqlite_file(&tmp, stem, &ds.headers, &transform.clean_rows)?;
-                let bytes = fs::read(&tmp).map_err(|source| CleanQueryError::Io { context: "reading temp SQLite".to_string(), source })?;
-                if dest.exists() { let _ = fs::remove_file(&dest); }
-                fs::rename(&tmp, &dest).map_err(|source| CleanQueryError::Io { context: "renaming SQLite output".to_string(), source })?;
-                let mut h = Sha256::new();
-                h.update(&bytes);
-                (dest, hex::encode(h.finalize()))
+                let (sha, bytes_w) = cleanquery_formats::writers::stream_write_sqlite_file(
+                    &dest,
+                    stem,
+                    &ds.headers,
+                    &transform.clean_rows,
+                    cancel_flag,
+                    |written, bytes_so_far| {
+                        let el = start.elapsed().as_millis().max(1) as u64;
+                        let st_el = stream_start.elapsed().as_millis().max(1) as u64;
+                        let rps = (written as u64 * 1000) / st_el.max(1);
+                        let eta = if written > 0 && written < total_clean {
+                            Some(((total_clean - written) as u64 * st_el) / (written as u64).max(1))
+                        } else {
+                            Some(0)
+                        };
+                        let frac = 0.35 + (written as f32 / total_clean.max(1) as f32) * 0.55;
+                        on_progress(ExportProgressUpdate {
+                            running: true,
+                            cancelled: false,
+                            failed: false,
+                            stage: "Stage 2/3 - Batched SQLite Bulk Load + SHA-256".to_string(),
+                            detail: format!("Committed {written}/{total_clean} rows ({:.1} MB written)...", bytes_so_far as f64 / (1024.0 * 1024.0)),
+                            percent: frac.min(0.90),
+                            rows_written: written,
+                            total_rows: total_clean,
+                            bytes_written: bytes_so_far,
+                            elapsed_ms: el,
+                            eta_ms: eta,
+                            rows_per_sec: rps,
+                        });
+                    },
+                )?;
+                last_bytes_written = bytes_w;
+                (dest, sha)
             }
             #[cfg(not(feature = "sqlite-io"))]
             {
                 return Err(CleanQueryError::domain(ErrorCode::ExportWriteFailed, "Export", "Rebuild with --features sqlite-io to export SQLite databases.".to_string(), false));
             }
         }
-        other => {
-            let cleaned_bytes = match other {
-                "json" => cleanquery_formats::writers::serialize_json_bytes(&ds.headers, &transform.clean_rows),
-                "jsonl" => cleanquery_formats::writers::serialize_jsonl_bytes(&ds.headers, &transform.clean_rows),
-                "xml" => cleanquery_formats::writers::serialize_xml_bytes(&ds.headers, &transform.clean_rows),
-                "fwf" => cleanquery_formats::writers::serialize_fwf_bytes(&ds.headers, &transform.clean_rows),
-                "csv.gz" => {
-                    let csv_bytes = cleanquery_formats::writers::serialize_csv_bytes(&ds.headers, &transform.clean_rows)?;
-                    cleanquery_formats::writers::compress_gzip_bytes(&csv_bytes)?
-                }
-                "csv.zst" => {
-                    let csv_bytes = cleanquery_formats::writers::serialize_csv_bytes(&ds.headers, &transform.clean_rows)?;
-                    cleanquery_formats::writers::compress_zstd_bytes(&csv_bytes)
-                }
-                "parquet" => {
-                    #[cfg(feature = "parquet-io")]
-                    { cleanquery_formats::writers::serialize_parquet_bytes(&ds.headers, &transform.clean_rows)? }
-                    #[cfg(not(feature = "parquet-io"))]
-                    { return Err(CleanQueryError::domain(ErrorCode::ExportWriteFailed, "Export", "Rebuild with --features parquet-io to export Parquet files.".to_string(), false)); }
-                }
-                "xlsx" => {
-                    #[cfg(feature = "excel-io")]
-                    { cleanquery_formats::writers::serialize_excel_bytes(&ds.headers, &transform.clean_rows)? }
-                    #[cfg(not(feature = "excel-io"))]
-                    { return Err(CleanQueryError::domain(ErrorCode::ExportWriteFailed, "Export", "Rebuild with --features excel-io to export Excel .xlsx files.".to_string(), false)); }
-                }
-                "avro" => {
-                    #[cfg(feature = "avro-io")]
-                    { cleanquery_formats::writers::serialize_avro_bytes(&ds.headers, &transform.clean_rows)? }
-                    #[cfg(not(feature = "avro-io"))]
-                    { return Err(CleanQueryError::domain(ErrorCode::ExportWriteFailed, "Export", "Rebuild with --features avro-io to export Apache Avro files.".to_string(), false)); }
-                }
-                "feather" => {
-                    #[cfg(feature = "arrow-io")]
-                    { cleanquery_formats::writers::serialize_arrow_ipc_bytes(&ds.headers, &transform.clean_rows)? }
-                    #[cfg(not(feature = "arrow-io"))]
-                    { return Err(CleanQueryError::domain(ErrorCode::ExportWriteFailed, "Export", "Rebuild with --features arrow-io to export Arrow / Feather files.".to_string(), false)); }
-                }
-                _ => cleanquery_formats::writers::serialize_csv_bytes(&ds.headers, &transform.clean_rows)?,
-            };
-            let dest = out_dir.join(format!("{stem}_cleaned.{other}"));
-            let sha = atomic_write_bytes(&dest, &cleaned_bytes)?;
-            (dest, sha)
+        "xlsx" => {
+            #[cfg(feature = "excel-io")]
+            {
+                let dest = out_dir.join(format!("{stem}_cleaned.xlsx"));
+                let sheet_total = (total_clean.max(1) + 1_048_575 - 1) / 1_048_575;
+                let (sha, bytes_w) = cleanquery_formats::writers::stream_write_excel_file(
+                    &dest,
+                    &ds.headers,
+                    &transform.clean_rows,
+                    cancel_flag,
+                    |written, bytes_so_far| {
+                        let el = start.elapsed().as_millis().max(1) as u64;
+                        let st_el = stream_start.elapsed().as_millis().max(1) as u64;
+                        let rps = (written as u64 * 1000) / st_el.max(1);
+                        let eta = if written > 0 && written < total_clean {
+                            Some(((total_clean - written) as u64 * st_el) / (written as u64).max(1))
+                        } else {
+                            Some(0)
+                        };
+                        let frac = 0.35 + (written as f32 / total_clean.max(1) as f32) * 0.55;
+                        on_progress(ExportProgressUpdate {
+                            running: true,
+                            cancelled: false,
+                            failed: false,
+                            stage: format!("Stage 2/3 - Streaming Excel ({sheet_total} worksheet(s), constant_memory)"),
+                            detail: format!("Wrote {written}/{total_clean} rows across Data_1..Data_{sheet_total} (~{:.1} MB)...", bytes_so_far as f64 / (1024.0 * 1024.0)),
+                            percent: frac.min(0.90),
+                            rows_written: written,
+                            total_rows: total_clean,
+                            bytes_written: bytes_so_far,
+                            elapsed_ms: el,
+                            eta_ms: eta,
+                            rows_per_sec: rps,
+                        });
+                    },
+                )?;
+                last_bytes_written = bytes_w;
+                (dest, sha)
+            }
+            #[cfg(not(feature = "excel-io"))]
+            {
+                return Err(CleanQueryError::domain(ErrorCode::ExportWriteFailed, "Export", "Rebuild with --features excel-io to export Excel .xlsx files.".to_string(), false));
+            }
         }
+        "avro" => {
+            #[cfg(feature = "avro-io")]
+            {
+                let dest = out_dir.join(format!("{stem}_cleaned.avro"));
+                let (sha, bytes_w) = cleanquery_formats::writers::stream_write_avro_file(
+                    &dest,
+                    &ds.headers,
+                    &transform.clean_rows,
+                    cancel_flag,
+                    |written, bytes_so_far| {
+                        let el = start.elapsed().as_millis().max(1) as u64;
+                        let st_el = stream_start.elapsed().as_millis().max(1) as u64;
+                        let rps = (written as u64 * 1000) / st_el.max(1);
+                        let eta = if written > 0 && written < total_clean {
+                            Some(((total_clean - written) as u64 * st_el) / (written as u64).max(1))
+                        } else {
+                            Some(0)
+                        };
+                        let frac = 0.35 + (written as f32 / total_clean.max(1) as f32) * 0.55;
+                        on_progress(ExportProgressUpdate {
+                            running: true,
+                            cancelled: false,
+                            failed: false,
+                            stage: "Stage 2/3 - Streaming Apache Avro + SHA-256".to_string(),
+                            detail: format!("Wrote {written}/{total_clean} records ({:.1} MB flushed)...", bytes_so_far as f64 / (1024.0 * 1024.0)),
+                            percent: frac.min(0.90),
+                            rows_written: written,
+                            total_rows: total_clean,
+                            bytes_written: bytes_so_far,
+                            elapsed_ms: el,
+                            eta_ms: eta,
+                            rows_per_sec: rps,
+                        });
+                    },
+                )?;
+                last_bytes_written = bytes_w;
+                (dest, sha)
+            }
+            #[cfg(not(feature = "avro-io"))]
+            {
+                return Err(CleanQueryError::domain(ErrorCode::ExportWriteFailed, "Export", "Rebuild with --features avro-io to export Apache Avro files.".to_string(), false));
+            }
+        }
+        _ => unreachable!(),
     };
+
+    on_progress(ExportProgressUpdate {
+        running: true,
+        cancelled: false,
+        failed: false,
+        stage: "Stage 3/3 - Writing Quarantine, Manifest & Audit Bundle".to_string(),
+        detail: format!("Finalizing lineage sidecars (Output SHA-256 {}...)...", &cleaned_sha256[..16]),
+        percent: 0.94,
+        rows_written: total_clean,
+        total_rows: total_clean,
+        bytes_written: last_bytes_written,
+        elapsed_ms: start.elapsed().as_millis().max(1) as u64,
+        eta_ms: Some(0),
+        rows_per_sec: (total_clean as u64 * 1000) / start.elapsed().as_millis().max(1) as u64,
+    });
+
     log.action(format!(
         "Exported & atomically verified '{}' ({} clean rows, format={fmt}, SHA-256 {}...).",
         cleaned_file.display(),
@@ -1394,7 +1954,14 @@ pub fn run_pipeline(
             })
             .collect();
         let q_path = PathBuf::from(&cfg.quarantine_dir).join(format!("{stem}_quarantine.csv"));
-        let _ = atomic_write_bytes(&q_path, &serialize_csv(&q_headers, &q_rows)?)?;
+        let _ = cleanquery_formats::writers::stream_write_text_like_file(
+            &q_path,
+            "csv",
+            &q_headers,
+            &q_rows,
+            cancel_flag,
+            |_, _| {},
+        )?;
         Some(q_path)
     } else {
         None
@@ -1447,21 +2014,37 @@ pub fn run_pipeline(
         },
         "configSnapshot": cfg,
         "healthChecks": ds.health_checks,
-        "primaryKeyCheck": pk_result,
-        "customRuleResults": rule_results,
+        "primaryKeyCheck": pk_res,
+        "customRuleResults": rule_res,
         "castSummary": transform.summary,
         "auditTrail": audit_sink.events(),
     });
     let _ = atomic_write_bytes(&audit_bundle, serde_json::to_string_pretty(&bundle).unwrap_or_default().as_bytes())?;
 
+    let total_el = start.elapsed().as_millis().max(1) as u64;
+    on_progress(ExportProgressUpdate {
+        running: false,
+        cancelled: false,
+        failed: false,
+        stage: "Completed - Streaming Export & SHA-256 Verified".to_string(),
+        detail: format!("Atomically wrote {} rows ({:.1} MB).", total_clean, last_bytes_written as f64 / (1024.0 * 1024.0)),
+        percent: 1.0,
+        rows_written: total_clean,
+        total_rows: total_clean,
+        bytes_written: last_bytes_written,
+        elapsed_ms: total_el,
+        eta_ms: Some(0),
+        rows_per_sec: (total_clean as u64 * 1000) / total_el.max(1),
+    });
+
     Ok(PipelineResult {
-        dataset_name: ds.file_name,
-        source_sha256: ds.sha256,
+        dataset_name: ds.file_name.clone(),
+        source_sha256: ds.sha256.clone(),
         total_rows: ds.total_rows,
         total_columns: ds.headers.len(),
-        pk_result,
-        rule_results,
-        cast_summary: transform.summary,
+        pk_result: pk_res,
+        rule_results: rule_res,
+        cast_summary: transform.summary.clone(),
         artifacts: ExportArtifacts {
             cleaned_file,
             cleaned_sha256,
@@ -1471,6 +2054,54 @@ pub fn run_pipeline(
             audit_bundle,
         },
     })
+}
+
+pub fn run_pipeline(
+    file_path: &Path,
+    cfg: &RuntimeConfig,
+    audit_sink: Arc<dyn AuditSink>,
+    template: Option<&RuleTemplate>,
+    out_dir: &Path,
+    output_format: &str,
+    force_allow_lossy: bool,
+) -> Result<PipelineResult, CleanQueryError> {
+    let log = FormAudit::new(audit_sink.clone(), "CleanQueryEngine");
+    let meta = fs::metadata(file_path).map_err(|source| CleanQueryError::Io {
+        context: format!("stating {}", file_path.display()),
+        source,
+    })?;
+    let max_bytes = cfg.max_file_size_mb * 1024 * 1024;
+    if meta.len() > max_bytes {
+        log.error(ErrorCode::CfgFileTooLarge, format!("File exceeds configured {} MB guard.", cfg.max_file_size_mb));
+        return Err(CleanQueryError::domain(
+            ErrorCode::CfgFileTooLarge,
+            "IngestEngine",
+            format!("File size {} bytes exceeds max_file_size_mb ({} MB).", meta.len(), cfg.max_file_size_mb),
+            false,
+        ));
+    }
+
+    let ds = load_dataset(file_path)?;
+    log.info(format!(
+        "Loaded '{}' ({} bytes, {} rows x {} cols, SHA-256 {}...).",
+        ds.file_name, ds.file_size_bytes, ds.total_rows, ds.headers.len(), &ds.sha256[..16]
+    ));
+
+    let cancel_flag = AtomicBool::new(false);
+    export_loaded_dataset_streaming(
+        &ds,
+        cfg,
+        audit_sink,
+        template,
+        None,
+        None,
+        Vec::new(),
+        out_dir,
+        output_format,
+        force_allow_lossy,
+        &cancel_flag,
+        |_| {},
+    )
 }
 `,
   };

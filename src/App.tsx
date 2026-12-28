@@ -6,6 +6,7 @@ import {
 import {
   AuditEvent,
   BatchRunEntry,
+  CachedTransformOutput,
   CastApplyProgress,
   CheckpointState,
   CustomValidationRule,
@@ -25,6 +26,7 @@ import { audit } from './engine/audit';
 import { computeChunkSizeBytes, formatBytes, loadConfig, saveConfig } from './engine/config';
 import {
   buildDefaultCastRules,
+  buildTransformSignature,
   executeTransformAsync,
   generateTestCsvString,
   ingestBlobStreaming,
@@ -110,6 +112,7 @@ export default function App() {
 
   const [castProgress, setCastProgress] = useState<CastApplyProgress | null>(null);
   const [castDirtySinceApply, setCastDirtySinceApply] = useState(false);
+  const [cachedTransform, setCachedTransform] = useState<CachedTransformOutput | null>(null);
 
   const [progress, setProgress] = useState<IngestProgress>({
     status: 'idle',
@@ -196,6 +199,7 @@ export default function App() {
     castCancelRef.current.cancelled = true;
     setCastProgress(null);
     setCastDirtySinceApply(false);
+    setCachedTransform(null);
 
     const skipped = params.skippedFiles ?? [];
     if (skipped.length > 0) {
@@ -240,10 +244,16 @@ export default function App() {
           setProgress({
             status: 'reading',
             fileName: params.fileName,
+            stage: info.stage,
             bytesRead: info.bytesRead,
             totalBytes: info.totalBytes,
             rowsParsed: info.rowsParsed,
-            percent: info.totalBytes > 0 ? Math.round((info.bytesRead / info.totalBytes) * 100) : 100,
+            percent:
+              typeof info.percentOverride === 'number'
+                ? info.percentOverride
+                : info.totalBytes > 0
+                ? Math.round((info.bytesRead / info.totalBytes) * 100)
+                : 100,
             chunkSizeBytes: info.chunkSizeBytes,
             effectiveYieldMs: info.effectiveYieldMs,
             elapsedMs: info.elapsedMs,
@@ -724,6 +734,13 @@ export default function App() {
     castAudit.info(
       `Applying ${castRules.filter((r) => r.enabled).length} schema/cast rule(s) across ${session.rows.length.toLocaleString()} rows.`
     );
+    const signature = buildTransformSignature({
+      session,
+      castRules,
+      strictMode: config.strictMode,
+      pkColumns,
+      dedupPolicy,
+    });
     try {
       const result = await executeTransformAsync({
         session,
@@ -737,15 +754,24 @@ export default function App() {
       });
       if (result.cancelled) {
         castAudit.warn(`Schema/cast apply cancelled after ${result.elapsedMs} ms.`, 'E-CST-099');
-      } else if (result.summary.abortedAtRow !== undefined) {
-        castAudit.error(
-          `Schema/cast aborted at row ${result.summary.abortedAtRow}: ${result.summary.abortReason}`,
-          'E-CST-002'
-        );
       } else {
-        castAudit.info(
-          `Schema/cast run finished in ${result.elapsedMs} ms — Clean: ${result.summary.cleanRows.toLocaleString()}, Rejected: ${result.summary.rejectedRows.toLocaleString()}, Coerced nulls: ${result.summary.coercedNulls.toLocaleString()}, Lossy: ${result.summary.lossyConversions.toLocaleString()}.`
-        );
+        setCachedTransform({
+          signature,
+          cleanRows: result.cleanRows,
+          rejectedRows: result.rejectedRows,
+          summary: result.summary,
+          elapsedMs: result.elapsedMs,
+        });
+        if (result.summary.abortedAtRow !== undefined) {
+          castAudit.error(
+            `Schema/cast aborted at row ${result.summary.abortedAtRow}: ${result.summary.abortReason}`,
+            'E-CST-002'
+          );
+        } else {
+          castAudit.info(
+            `Schema/cast run finished in ${result.elapsedMs} ms — Clean: ${result.summary.cleanRows.toLocaleString()}, Rejected: ${result.summary.rejectedRows.toLocaleString()}, Coerced nulls: ${result.summary.coercedNulls.toLocaleString()}, Lossy: ${result.summary.lossyConversions.toLocaleString()}.`
+          );
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -984,6 +1010,8 @@ export default function App() {
             appliedTemplateName={appliedTemplateName}
             pkResult={pkResult}
             ruleResults={ruleResults}
+            cachedTransform={cachedTransform}
+            onCacheTransform={setCachedTransform}
           />
         );
       case 'report':
@@ -997,6 +1025,8 @@ export default function App() {
             dedupPolicy={dedupPolicy}
             auditEvents={auditEvents}
             appliedTemplateName={appliedTemplateName}
+            cachedTransform={cachedTransform}
+            onCacheTransform={setCachedTransform}
           />
         );
       case 'audit':

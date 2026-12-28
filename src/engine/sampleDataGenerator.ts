@@ -217,16 +217,58 @@ export async function gzipCompressString(text: string): Promise<Uint8Array | nul
 }
 
 /** Builds a minimal valid OOXML .xlsx spreadsheet (using JSZip) directly in the browser. */
-export async function buildMinimalXlsxBlob(headers: string[], rows: string[][]): Promise<Blob> {
+export const EXCEL_MAX_ROWS_PER_SHEET = 1_048_575; // 1,048,576 minus 1 header row
+export const EXCEL_MAX_COLS = 16_384;
+export const EXCEL_MAX_CELL_CHARS = 32_767;
+
+function sanitizeExcelCell(raw: string): string {
+  if (raw.length <= EXCEL_MAX_CELL_CHARS) return raw;
+  return `${raw.slice(0, EXCEL_MAX_CELL_CHARS - 12)}…[truncated]`;
+}
+
+/** Builds a valid OOXML .xlsx spreadsheet (using JSZip), auto-splitting >1,048,575 rows across multiple sheets. */
+export async function buildMinimalXlsxBlob(
+  headers: string[],
+  rows: string[][],
+  opts?: {
+    signal?: { cancelled: boolean };
+    onProgress?: (percent: number, rowsWritten: number, stage: string) => void;
+  }
+): Promise<Blob> {
+  if (headers.length > EXCEL_MAX_COLS) {
+    throw new Error(
+      `Excel allows at most ${EXCEL_MAX_COLS.toLocaleString()} columns per sheet (file has ${headers.length.toLocaleString()}). Export CSV or Parquet for ultra-wide schemas.`
+    );
+  }
   const zip = new JSZip();
+  const totalRows = rows.length;
+  const sheetCount = Math.max(1, Math.ceil(totalRows / EXCEL_MAX_ROWS_PER_SHEET));
+
+  const overrides: string[] = [
+    '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
+  ];
+  const sheetXmlTags: string[] = [];
+  const wbRels: string[] = [];
+
+  for (let s = 0; s < sheetCount; s++) {
+    const num = s + 1;
+    const sheetName = sheetCount === 1 ? 'CleanedData' : `Data_${num}`;
+    overrides.push(
+      `<Override PartName="/xl/worksheets/sheet${num}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+    );
+    sheetXmlTags.push(`<sheet name="${sheetName}" sheetId="${num}" r:id="rId${num}"/>`);
+    wbRels.push(
+      `<Relationship Id="rId${num}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${num}.xml"/>`
+    );
+  }
+
   zip.file(
     '[Content_Types].xml',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
-  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  ${overrides.join('\n  ')}
 </Types>`
   );
   zip.file(
@@ -240,18 +282,18 @@ export async function buildMinimalXlsxBlob(headers: string[], rows: string[][]):
     'xl/workbook.xml',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheets><sheet name="CleanedData" sheetId="1" r:id="rId1"/></sheets>
+  <sheets>${sheetXmlTags.join('')}</sheets>
 </workbook>`
   );
   zip.file(
     'xl/_rels/workbook.xml.rels',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  ${wbRels.join('\n  ')}
 </Relationships>`
   );
 
-  const colLetter = (idx: number): string => {
+  const colLetters = headers.map((_, idx) => {
     let n = idx + 1;
     let s = '';
     while (n > 0) {
@@ -260,25 +302,55 @@ export async function buildMinimalXlsxBlob(headers: string[], rows: string[][]):
       n = Math.floor((n - 1) / 26);
     }
     return s;
-  };
+  });
 
-  const sheetParts: string[] = [
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>\n',
-  ];
-  const allRows = [headers, ...rows];
-  for (let r = 0; r < allRows.length; r++) {
-    sheetParts.push(`<row r="${r + 1}">`);
-    const row = allRows[r];
+  const escapedHeaders = headers.map((h) => xmlEscape(sanitizeExcelCell(h)));
+  let writtenGlobal = 0;
+
+  for (let s = 0; s < sheetCount; s++) {
+    const startIdx = s * EXCEL_MAX_ROWS_PER_SHEET;
+    const endIdx = Math.min(totalRows, startIdx + EXCEL_MAX_ROWS_PER_SHEET);
+    const sheetParts: string[] = [
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>\n',
+    ];
+
+    sheetParts.push('<row r="1">');
     for (let c = 0; c < headers.length; c++) {
-      const ref = `${colLetter(c)}${r + 1}`;
-      const val = xmlEscape(row[c] ?? '');
-      sheetParts.push(`<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${val}</t></is></c>`);
+      sheetParts.push(`<c r="${colLetters[c]}1" t="inlineStr"><is><t xml:space="preserve">${escapedHeaders[c]}</t></is></c>`);
     }
     sheetParts.push('</row>\n');
-  }
-  sheetParts.push('</sheetData></worksheet>');
-  zip.file('xl/worksheets/sheet1.xml', sheetParts.join(''));
 
+    for (let r = startIdx; r < endIdx; r++) {
+      if (opts?.signal?.cancelled) {
+        throw new Error('Export cancelled by operator.');
+      }
+      const excelRowNum = r - startIdx + 2;
+      sheetParts.push(`<row r="${excelRowNum}">`);
+      const row = rows[r];
+      for (let c = 0; c < headers.length; c++) {
+        const val = xmlEscape(sanitizeExcelCell(row[c] ?? ''));
+        sheetParts.push(
+          `<c r="${colLetters[c]}${excelRowNum}" t="inlineStr"><is><t xml:space="preserve">${val}</t></is></c>`
+        );
+      }
+      sheetParts.push('</row>\n');
+      writtenGlobal++;
+      if (writtenGlobal % 5000 === 0) {
+        const pct = Math.min(82, Math.max(5, Math.round((writtenGlobal / Math.max(1, totalRows)) * 82)));
+        opts?.onProgress?.(
+          pct,
+          writtenGlobal,
+          `Writing Worksheet ${s + 1}/${sheetCount} (${writtenGlobal.toLocaleString()} rows)...`
+        );
+        await new Promise((res) => setTimeout(res, 0));
+      }
+    }
+
+    sheetParts.push('</sheetData></worksheet>');
+    zip.file(`xl/worksheets/sheet${s + 1}.xml`, sheetParts.join(''));
+  }
+
+  opts?.onProgress?.(85, totalRows, `Compressing .xlsx OOXML archive (${sheetCount} sheet${sheetCount > 1 ? 's' : ''})...`);
   return zip.generateAsync({
     type: 'blob',
     mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',

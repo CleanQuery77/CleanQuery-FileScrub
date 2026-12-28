@@ -184,8 +184,18 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
 
       {/* Paths & Audit Storage */}
       <div className="space-y-3 border-t border-slate-100 pt-4">
-        <div className="text-[12px] font-semibold text-[#065f46]">03. Audit Logs, Spill Disk &amp; Quarantine Paths</div>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="text-[12px] font-semibold text-[#065f46]">03. Directories &amp; Audit Format</div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <label className="block">
+            <span className="text-[12px] text-slate-600">Templates Directory</span>
+            <input
+              type="text"
+              value={draft.templatesDir}
+              onChange={(e) => update('templatesDir', e.target.value)}
+              placeholder="./templates"
+              className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono text-[12px]"
+            />
+          </label>
           <label className="block">
             <span className="text-[12px] text-slate-600">Audit Log Directory</span>
             <input

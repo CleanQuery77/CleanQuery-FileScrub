@@ -1,23 +1,28 @@
-import React, { useMemo, useState } from 'react';
-import { Download, FlaskConical, PackageCheck, ShieldCheck } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Download, FlaskConical, PackageCheck, ShieldCheck, XCircle } from 'lucide-react';
 import {
   AuditEvent,
+  CachedTransformOutput,
+  CastApplyProgress,
   DedupPolicy,
   EngineConfig,
+  ExportStreamProgress,
   FileSession,
   PkCheckResult,
   RuleCheckResult,
   TypeCastRule,
 } from '../../types';
-import { downloadTextFile, executeTransform, serializeCsv, serializeJsonl } from '../../engine/fileEngine';
 import {
-  buildMinimalXlsxBlob,
-  gzipCompressString,
-  serializeFwf,
-  serializeJson,
-  serializeXml,
-} from '../../engine/sampleDataGenerator';
-import { computeStringSha256, tokenizeCellValue } from '../../engine/governance';
+  buildTransformSignature,
+  downloadTextFile,
+  executeExportStreamAsync,
+  executeTransform,
+  executeTransformAsync,
+  serializeCsv,
+} from '../../engine/fileEngine';
+import { buildMinimalXlsxBlob } from '../../engine/sampleDataGenerator';
+import { IncrementalSha256, tokenizeCellValue } from '../../engine/governance';
+import { formatBytes } from '../../engine/config';
 import { audit } from '../../engine/audit';
 
 type ExportFormatId =
@@ -55,12 +60,16 @@ const EXPORT_FORMAT_OPTIONS: Array<{ id: ExportFormatId; label: string; browserN
   { id: 'sqlite', label: 'SQLite Database (.sqlite — Rust Desktop/CLI)', browserNative: false },
 ];
 
-async function computeBytesSha256(bytes: Uint8Array): Promise<string> {
-  const buf = new Uint8Array(bytes).buffer;
-  const hash = await crypto.subtle.digest('SHA-256', buf);
-  return Array.from(new Uint8Array(hash))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
+async function computeBytesSha256Streamed(bytes: Uint8Array): Promise<string> {
+  const hasher = new IncrementalSha256();
+  const CHUNK = 512 * 1024;
+  for (let off = 0; off < bytes.length; off += CHUNK) {
+    hasher.update(bytes.subarray(off, Math.min(bytes.length, off + CHUNK)));
+    if (off + CHUNK < bytes.length) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+  return hasher.digestHex();
 }
 
 function downloadBlob(fileName: string, blob: Blob): void {
@@ -74,6 +83,15 @@ function downloadBlob(fileName: string, blob: Blob): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function formatDurationMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return 'Calculating...';
+  if (ms < 1000) return `${Math.max(1, Math.round(ms))} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const m = Math.floor(ms / 60_000);
+  const s = Math.round((ms % 60_000) / 1000);
+  return `${m}m ${s}s`;
+}
+
 interface ExportFormProps {
   session: FileSession | null;
   config: EngineConfig;
@@ -84,6 +102,8 @@ interface ExportFormProps {
   appliedTemplateName?: string;
   pkResult: PkCheckResult | null;
   ruleResults: RuleCheckResult[];
+  cachedTransform: CachedTransformOutput | null;
+  onCacheTransform: (next: CachedTransformOutput) => void;
 }
 
 interface DryRunEstimate {
@@ -107,19 +127,84 @@ export const ExportForm: React.FC<ExportFormProps> = ({
   appliedTemplateName,
   pkResult,
   ruleResults,
+  cachedTransform,
+  onCacheTransform,
 }) => {
   const [format, setFormat] = useState<ExportFormatId>('csv');
   const [exportedNote, setExportedNote] = useState<string | null>(null);
   const [verifiedHash, setVerifiedHash] = useState<{ fileName: string; sha256: string; rows: number } | null>(null);
   const [dryRun, setDryRun] = useState<DryRunEstimate | null>(null);
-  const [verifying, setVerifying] = useState(false);
+  const [prepProgress, setPrepProgress] = useState<CastApplyProgress | null>(null);
+  const [exportProgress, setExportProgress] = useState<ExportStreamProgress | null>(null);
+  const [localResult, setLocalResult] = useState<CachedTransformOutput | null>(null);
 
-  const result = useMemo(() => {
-    if (!session || !session.isTextParsed) return null;
-    return executeTransform(session, castRules, config.strictMode, { pkColumns, policy: dedupPolicy });
+  const prepCancelRef = useRef<{ cancelled: boolean }>({ cancelled: false });
+  const exportCancelRef = useRef<{ cancelled: boolean }>({ cancelled: false });
+
+  const signature = useMemo(() => {
+    if (!session || !session.isTextParsed) return '';
+    return buildTransformSignature({
+      session,
+      castRules,
+      strictMode: config.strictMode,
+      pkColumns,
+      dedupPolicy,
+    });
   }, [session, castRules, config.strictMode, pkColumns, dedupPolicy]);
 
-  if (!session || !session.isTextParsed || !result) {
+  const activeResult = useMemo(() => {
+    if (!signature) return null;
+    if (cachedTransform && cachedTransform.signature === signature) return cachedTransform;
+    if (localResult && localResult.signature === signature) return localResult;
+    return null;
+  }, [signature, cachedTransform, localResult]);
+
+  // If schema/cast wasn't applied yet (or rules changed), run async chunked prep without blocking UI
+  useEffect(() => {
+    if (!session || !session.isTextParsed || !signature) return;
+    if (cachedTransform && cachedTransform.signature === signature) {
+      setPrepProgress(null);
+      return;
+    }
+    if (localResult && localResult.signature === signature) {
+      setPrepProgress(null);
+      return;
+    }
+
+    const cancelToken = { cancelled: false };
+    prepCancelRef.current = cancelToken;
+
+    void executeTransformAsync({
+      session,
+      castRules,
+      strictMode: config.strictMode,
+      yieldMs: config.yieldMs,
+      maxRamMb: config.maxRamMb,
+      dedupOptions: { pkColumns, policy: dedupPolicy },
+      signal: cancelToken,
+      onProgress: (p) => {
+        if (!cancelToken.cancelled) setPrepProgress(p);
+      },
+    }).then((res) => {
+      if (cancelToken.cancelled || res.cancelled) return;
+      const cached: CachedTransformOutput = {
+        signature,
+        cleanRows: res.cleanRows,
+        rejectedRows: res.rejectedRows,
+        summary: res.summary,
+        elapsedMs: res.elapsedMs,
+      };
+      setLocalResult(cached);
+      onCacheTransform(cached);
+      setPrepProgress(null);
+    });
+
+    return () => {
+      cancelToken.cancelled = true;
+    };
+  }, [session, signature, castRules, config.strictMode, config.yieldMs, config.maxRamMb, pkColumns, dedupPolicy, cachedTransform, localResult, onCacheTransform]);
+
+  if (!session || !session.isTextParsed) {
     return (
       <div className="py-12 text-center space-y-2">
         <p className="text-slate-700 font-medium">Load a parsed file to run casting enforcement and download the cleaned output.</p>
@@ -130,13 +215,51 @@ export const ExportForm: React.FC<ExportFormProps> = ({
     );
   }
 
+  if (!activeResult) {
+    const pct = Math.min(100, Math.max(2, prepProgress?.percent ?? 5));
+    return (
+      <div className="py-8 max-w-2xl mx-auto space-y-4">
+        <div className="p-4 border border-[#10B981]/50 bg-emerald-50/40 rounded-md space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h3 className="text-[14px] font-semibold text-slate-900">
+                Preparing Clean Export Buffer (Non-Blocking Chunked Pass)
+              </h3>
+              <p className="text-[12px] text-slate-600">
+                {prepProgress?.stage ?? 'Initializing chunked transformation...'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                prepCancelRef.current.cancelled = true;
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 bg-white text-slate-700 text-[12px] font-medium rounded-md hover:bg-slate-50"
+            >
+              <XCircle className="w-3.5 h-3.5" />
+              Cancel
+            </button>
+          </div>
+          <div className="w-full h-3 bg-white border border-emerald-200 rounded-full overflow-hidden">
+            <div className="h-full bg-[#047857] transition-all duration-150" style={{ width: `${pct}%` }} />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] font-mono text-slate-700 tabular-nums">
+            <span>{pct}% · {(prepProgress?.rowsProcessed ?? 0).toLocaleString()} / {session.totalRows.toLocaleString()} rows</span>
+            <span>Elapsed: {formatDurationMs(prepProgress?.elapsedMs)} · ETA: {formatDurationMs(prepProgress?.estimatedRemainingMs)}</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const baseName = session.fileName.replace(/\.[^.]+$/, '');
-  const { summary, cleanRows, rejectedRows } = result;
+  const { summary, cleanRows, rejectedRows } = activeResult;
   const blockedByLossyConsent = summary.unacknowledgedLossyColumns.length > 0;
   const piiColumns = session.profiles.filter((p) => Boolean(p.piiSuspect));
+  const isExporting = exportProgress?.status === 'running';
 
   const handleDryRun = () => {
-    const sampleRows = Math.min(session.rows.length, Math.max(50, Math.floor(session.rows.length * 0.1)));
+    const sampleRows = Math.min(session.rows.length, Math.max(50, Math.min(5000, Math.floor(session.rows.length * 0.1))));
     const t0 = performance.now();
     const est = executeTransform(session, castRules, config.strictMode, {
       pkColumns,
@@ -162,56 +285,102 @@ export const ExportForm: React.FC<ExportFormProps> = ({
   const selectedOption = EXPORT_FORMAT_OPTIONS.find((o) => o.id === format) ?? EXPORT_FORMAT_OPTIONS[0];
 
   const handleDownloadCleaned = async () => {
-    if (summary.abortedAtRow !== undefined || blockedByLossyConsent) return;
+    if (summary.abortedAtRow !== undefined || blockedByLossyConsent || isExporting) return;
     if (!selectedOption.browserNative) {
       setExportedNote(
         `${selectedOption.label} is written natively by the Rust Desktop App / CLI (run Export Rust ZIP and select "${format}" on the Export form, or pass --format ${format}).`
       );
       return;
     }
-    setVerifying(true);
+
+    exportCancelRef.current = { cancelled: false };
+    setExportedNote(null);
+
     try {
-      let outName = `${baseName}_cleaned.${format}`;
+      let outName = format === 'gz' ? `${baseName}_cleaned.csv.gz` : `${baseName}_cleaned.${format}`;
       let outputSha256 = '';
 
       if (format === 'xlsx') {
-        const blob = await buildMinimalXlsxBlob(session.headers, cleanRows);
+        setExportProgress({
+          status: 'running',
+          stage: 'Building OOXML Workbook (.xlsx)',
+          detail: `Packaging ${cleanRows.length.toLocaleString()} rows into spreadsheet XML...`,
+          percent: 35,
+          rowsWritten: 0,
+          totalRows: cleanRows.length,
+          bytesWritten: 0,
+          elapsedMs: 1,
+          estimatedRemainingMs: null,
+          rowsPerSec: 0,
+          streamingToDisk: false,
+        });
+        const t0 = performance.now();
+        const blob = await buildMinimalXlsxBlob(session.headers, cleanRows, {
+          signal: exportCancelRef.current,
+          onProgress: (percent, rowsWritten, stage) => {
+            const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
+            const rps = Math.round((rowsWritten / elapsedMs) * 1000);
+            const eta =
+              rowsWritten > 0 && rowsWritten < cleanRows.length
+                ? Math.round(((cleanRows.length - rowsWritten) / Math.max(1, rowsWritten)) * elapsedMs)
+                : null;
+            setExportProgress({
+              status: 'running',
+              stage,
+              detail: `${rowsWritten.toLocaleString()} / ${cleanRows.length.toLocaleString()} rows serialized...`,
+              percent,
+              rowsWritten,
+              totalRows: cleanRows.length,
+              bytesWritten: 0,
+              elapsedMs,
+              estimatedRemainingMs: eta,
+              rowsPerSec: rps,
+              streamingToDisk: false,
+            });
+          },
+        });
         const bytes = new Uint8Array(await blob.arrayBuffer());
-        outputSha256 = await computeBytesSha256(bytes);
+        outputSha256 = await computeBytesSha256Streamed(bytes);
         downloadBlob(outName, blob);
-      } else if (format === 'gz') {
-        const csvText = serializeCsv(session.headers, cleanRows);
-        const gzBytes = await gzipCompressString(csvText);
-        if (!gzBytes) {
-          setExportedNote('This browser does not support CompressionStream("gzip"). Export CSV or use the Rust desktop app for .csv.gz output.');
+        const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
+        setExportProgress({
+          status: 'completed',
+          stage: 'Completed · Export & SHA-256 Verified',
+          detail: `${cleanRows.length.toLocaleString()} rows (${formatBytes(bytes.byteLength)}) packaged and verified.`,
+          percent: 100,
+          rowsWritten: cleanRows.length,
+          totalRows: cleanRows.length,
+          bytesWritten: bytes.byteLength,
+          elapsedMs,
+          estimatedRemainingMs: 0,
+          rowsPerSec: Math.round((cleanRows.length / elapsedMs) * 1000),
+          streamingToDisk: false,
+        });
+      } else {
+        const streamFormat = (
+          format === 'json' ||
+          format === 'jsonl' ||
+          format === 'xml' ||
+          format === 'fwf' ||
+          format === 'gz'
+            ? format
+            : 'csv'
+        ) as 'csv' | 'json' | 'jsonl' | 'xml' | 'fwf' | 'gz';
+        const res = await executeExportStreamAsync({
+          format: streamFormat,
+          headers: session.headers,
+          rows: cleanRows,
+          yieldMs: config.yieldMs,
+          writableStream: null,
+          signal: exportCancelRef.current,
+          onProgress: (p) => setExportProgress(p),
+        });
+        if (res.cancelled || !res.blob) {
+          setExportedNote('Export cancelled by operator.');
           return;
         }
-        outName = `${baseName}_cleaned.csv.gz`;
-        outputSha256 = await computeBytesSha256(gzBytes);
-        downloadBlob(outName, new Blob([new Uint8Array(gzBytes).buffer], { type: 'application/gzip' }));
-      } else {
-        const content =
-          format === 'csv'
-            ? serializeCsv(session.headers, cleanRows)
-            : format === 'json'
-              ? serializeJson(session.headers, cleanRows)
-              : format === 'jsonl'
-                ? serializeJsonl(session.headers, cleanRows)
-                : format === 'xml'
-                  ? serializeXml(session.headers, cleanRows)
-                  : serializeFwf(session.headers, cleanRows);
-        const mime =
-          format === 'csv'
-            ? 'text/csv;charset=utf-8'
-            : format === 'json'
-              ? 'application/json;charset=utf-8'
-              : format === 'jsonl'
-                ? 'application/x-ndjson;charset=utf-8'
-                : format === 'xml'
-                  ? 'application/xml;charset=utf-8'
-                  : 'text/plain;charset=utf-8';
-        outputSha256 = await computeStringSha256(content);
-        downloadTextFile(outName, content, mime);
+        outputSha256 = res.sha256;
+        downloadBlob(outName, res.blob);
       }
 
       setVerifiedHash({ fileName: outName, sha256: outputSha256, rows: cleanRows.length });
@@ -243,16 +412,35 @@ export const ExportForm: React.FC<ExportFormProps> = ({
       setExportedNote(
         `Downloaded & SHA-256 verified ${outName}${config.exportChecksumSidecar ? ' + manifest sidecar' : ''}.`
       );
-    } finally {
-      setVerifying(false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setExportProgress((prev) =>
+        prev
+          ? { ...prev, status: 'error', stage: 'Export Failed', detail: msg, estimatedRemainingMs: 0 }
+          : null
+      );
+      setExportedNote(`Export failed: ${msg}`);
     }
   };
 
-  const handleDownloadQuarantine = () => {
+  const handleDownloadQuarantine = async () => {
     const headers = ['source_row_num', 'rejection_reason', ...session.headers];
     const rows = rejectedRows.map((r) => [String(r.rowNum), r.reason, ...r.row]);
     const outName = `${baseName}_quarantine.csv`;
-    downloadTextFile(outName, serializeCsv(headers, rows), 'text/csv;charset=utf-8');
+    if (rows.length > 5000) {
+      exportCancelRef.current = { cancelled: false };
+      const res = await executeExportStreamAsync({
+        format: 'csv',
+        headers,
+        rows,
+        yieldMs: config.yieldMs,
+        signal: exportCancelRef.current,
+        onProgress: (p) => setExportProgress(p),
+      });
+      if (!res.cancelled && res.blob) downloadBlob(outName, res.blob);
+    } else {
+      downloadTextFile(outName, serializeCsv(headers, rows), 'text/csv;charset=utf-8');
+    }
     formAudit.action(`Exported quarantine dead-letter file "${outName}" (${rejectedRows.length} rows).`);
     setExportedNote(`Downloaded ${outName} (${rejectedRows.length} rejected rows).`);
   };
@@ -361,11 +549,55 @@ export const ExportForm: React.FC<ExportFormProps> = ({
         </div>
       </div>
 
+      {/* Streaming Export Progress Panel */}
+      {exportProgress && exportProgress.status !== 'idle' && (
+        <div
+          className={`border rounded-md p-3.5 space-y-2 ${
+            exportProgress.status === 'error'
+              ? 'bg-red-50/70 border-red-300'
+              : exportProgress.status === 'cancelled'
+                ? 'bg-amber-50/70 border-amber-300'
+                : 'bg-emerald-50/50 border-emerald-200'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-slate-900">{exportProgress.stage}</span>
+            <span className="font-mono text-[12px] font-semibold text-[#047857] tabular-nums">
+              {exportProgress.percent}% ({exportProgress.rowsWritten.toLocaleString()} / {exportProgress.totalRows.toLocaleString()} rows)
+            </span>
+          </div>
+          <div className="w-full h-2.5 bg-white border border-emerald-200 rounded-full overflow-hidden">
+            <div
+              className={`h-full transition-all duration-150 ${
+                exportProgress.status === 'error'
+                  ? 'bg-red-600'
+                  : exportProgress.status === 'cancelled'
+                    ? 'bg-amber-500'
+                    : 'bg-[#047857]'
+              }`}
+              style={{ width: `${Math.min(100, Math.max(0, exportProgress.percent))}%` }}
+            />
+          </div>
+          <div className="text-[12px] text-slate-700">{exportProgress.detail}</div>
+          <div className="flex flex-wrap items-center gap-4 text-[11.5px] font-mono text-slate-700 tabular-nums">
+            <span>Size: {formatBytes(exportProgress.bytesWritten)}</span>
+            <span>Elapsed: {formatDurationMs(exportProgress.elapsedMs)}</span>
+            <span>
+              {exportProgress.status === 'running' ? 'Approx Remaining' : 'Total Time'}:{' '}
+              {exportProgress.status === 'running'
+                ? formatDurationMs(exportProgress.estimatedRemainingMs)
+                : formatDurationMs(exportProgress.elapsedMs)}
+            </span>
+            <span>Speed: {exportProgress.rowsPerSec.toLocaleString()} rows/s</span>
+          </div>
+        </div>
+      )}
+
       {/* Dry-Run Estimate Panel */}
       {dryRun && (
         <div className="border border-slate-200 rounded-md p-3 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-[12px]">
           <div className="font-medium text-slate-900">
-            Dry-Run Estimate (sampled {dryRun.sampleRows.toLocaleString()} rows / 10% in {dryRun.sampleMs} ms)
+            Dry-Run Estimate (sampled {dryRun.sampleRows.toLocaleString()} rows in {dryRun.sampleMs} ms)
           </div>
           <div className="font-mono tabular-nums text-slate-700">
             ~{dryRun.projectedTotalMs} ms full · ~{dryRun.projectedRejected} rej · ~{dryRun.projectedDeduped} dedup · ~{dryRun.projectedLossy} lossy
@@ -467,21 +699,33 @@ export const ExportForm: React.FC<ExportFormProps> = ({
           {rejectedRows.length > 0 && (
             <button
               type="button"
-              onClick={handleDownloadQuarantine}
+              onClick={() => void handleDownloadQuarantine()}
               className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 text-slate-800 text-[12px] font-medium rounded-md hover:bg-slate-50"
             >
               <Download className="w-3.5 h-3.5" />
-              Quarantine ({rejectedRows.length})
+              Quarantine ({rejectedRows.length.toLocaleString()})
+            </button>
+          )}
+          {isExporting && (
+            <button
+              type="button"
+              onClick={() => {
+                exportCancelRef.current.cancelled = true;
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 border border-amber-300 bg-amber-50 text-amber-900 text-[12px] font-medium rounded-md hover:bg-amber-100"
+            >
+              <XCircle className="w-3.5 h-3.5" />
+              Cancel Export
             </button>
           )}
           <button
             type="button"
-            disabled={summary.abortedAtRow !== undefined || blockedByLossyConsent || verifying}
+            disabled={summary.abortedAtRow !== undefined || blockedByLossyConsent || isExporting}
             onClick={() => void handleDownloadCleaned()}
             className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#047857] text-white text-[12px] font-medium rounded-md hover:bg-[#065f46] disabled:opacity-40 transition-colors"
           >
             <Download className="w-3.5 h-3.5" />
-            {verifying ? 'Verifying SHA-256...' : 'Download Cleaned File'}
+            {isExporting ? 'Streaming & Hashing...' : 'Download Cleaned File'}
           </button>
         </div>
       </div>
@@ -518,7 +762,7 @@ export const ExportForm: React.FC<ExportFormProps> = ({
           </div>
           <div>Output SHA-256: {verifiedHash.sha256}</div>
           <div className="font-sans text-[11px] text-slate-500">
-            Desktop Rust writes to <span className="font-mono">.tmp</span>, fsyncs, verifies SHA-256, and atomically renames into place.
+            Desktop Rust streams to <span className="font-mono">.tmp</span> via a 1 MB buffer + incremental SHA-256, fsyncs, and atomically renames into place.
           </div>
         </div>
       )}

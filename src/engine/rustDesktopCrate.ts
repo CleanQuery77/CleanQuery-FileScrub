@@ -29,6 +29,7 @@ eframe.workspace = true
 egui.workspace = true
 image.workspace = true
 rfd.workspace = true
+serde_json.workspace = true
 
 [package.metadata.packager]
 product-name = "CleanQuery-FileScrub"
@@ -100,7 +101,8 @@ fn main() -> eframe::Result<()> {
     )
 }
 `,
-    'crates/cleanquery-desktop/src/app.rs': `use chrono::Utc;
+    'crates/cleanquery-desktop/src/app.rs': `#![allow(unused_imports, unused_variables, dead_code)]
+use chrono::Utc;
 use cleanquery_audit::{
     verify_ndjson_chain, AuditSeverity, AuditSink, FormAudit, HashChainAuditSink, LifecycleGuard,
 };
@@ -110,12 +112,14 @@ use cleanquery_core::{
     RoundingMode, RuleTemplate, TypeCastRule, ValidationRuleType,
 };
 use cleanquery_engine::{
-    build_default_cast_rules, load_template, run_pipeline, save_template, PipelineResult,
+    build_default_cast_rules, export_loaded_dataset_streaming, load_template, save_template,
+    ExportProgressUpdate, PipelineResult,
 };
-use cleanquery_formats::{load_dataset, LoadedDataset};
+use cleanquery_formats::{load_dataset_with_progress, IngestProgressUpdate, LoadedDataset};
 use cleanquery_rules::{
-    apply_cast_to_cell, execute_transform, execute_transform_with_progress, lossy_warning,
-    run_custom_rules, run_pk_check, CastProgressUpdate, PkCheckResult, RuleCheckResult,
+    apply_cast_to_cell, execute_transform_with_progress, lossy_warning, run_custom_rules,
+    run_pk_check, validate_and_normalize_default, CastProgressUpdate, PkCheckResult, RuleCheckResult,
+    TransformOutput,
 };
 use eframe::egui::{
     self, Color32, FontId, Pos2, Rect, RichText, Rounding, Stroke, TextStyle, TextureHandle,
@@ -240,6 +244,28 @@ struct PendingMismatch {
     extra_in_file: Vec<String>,
 }
 
+enum IngestWorkerMsg {
+    Progress(IngestProgressUpdate),
+    Finished {
+        path: PathBuf,
+        dataset: LoadedDataset,
+        pk_result: Option<PkCheckResult>,
+        rule_results: Vec<RuleCheckResult>,
+    },
+    Cancelled,
+    Error(String),
+}
+
+enum CastWorkerMsg {
+    Progress(CastProgressUpdate),
+    Finished(String, Arc<TransformOutput>),
+}
+
+enum ExportWorkerMsg {
+    Progress(ExportProgressUpdate),
+    Done(Result<PipelineResult, String>),
+}
+
 pub struct CleanQueryApp {
     config: RuntimeConfig,
     config_draft: RuntimeConfig,
@@ -262,10 +288,13 @@ pub struct CleanQueryApp {
 
     // Active File Session
     active_path: Option<PathBuf>,
-    dataset: Option<LoadedDataset>,
+    dataset: Option<Arc<LoadedDataset>>,
     ingest_status: String,
     ingest_error: Option<String>,
     ingest_progress: f32,
+    ingest_progress_info: Option<IngestProgressUpdate>,
+    ingest_rx: Option<mpsc::Receiver<IngestWorkerMsg>>,
+    ingest_cancel_flag: Option<Arc<AtomicBool>>,
     sample_gen_notice: Option<String>,
     pending_mismatch: Option<PendingMismatch>,
 
@@ -279,8 +308,9 @@ pub struct CleanQueryApp {
     selected_cast_col_idx: usize,
     cast_progress: Option<CastProgressUpdate>,
     cast_dirty_since_apply: bool,
-    cast_rx: Option<mpsc::Receiver<CastProgressUpdate>>,
+    cast_rx: Option<mpsc::Receiver<CastWorkerMsg>>,
     cast_cancel_flag: Option<Arc<AtomicBool>>,
+    cached_transform: Option<(String, Arc<TransformOutput>)>,
 
     // New Rule Form Inputs
     new_rule_col_idx: usize,
@@ -303,6 +333,9 @@ pub struct CleanQueryApp {
     export_out_dir: String,
     export_result: Option<PipelineResult>,
     export_notice: Option<String>,
+    export_progress: Option<ExportProgressUpdate>,
+    export_rx: Option<mpsc::Receiver<ExportWorkerMsg>>,
+    export_cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl CleanQueryApp {
@@ -342,6 +375,9 @@ impl CleanQueryApp {
             ingest_status: "Select a Rule Template option in Step 1 before opening a file.".to_string(),
             ingest_error: None,
             ingest_progress: 0.0,
+            ingest_progress_info: None,
+            ingest_rx: None,
+            ingest_cancel_flag: None,
             sample_gen_notice: None,
             pending_mismatch: None,
             pk_columns: Vec::new(),
@@ -355,6 +391,7 @@ impl CleanQueryApp {
             cast_dirty_since_apply: false,
             cast_rx: None,
             cast_cancel_flag: None,
+            cached_transform: None,
             new_rule_col_idx: 0,
             new_rule_type: ValidationRuleType::NotNull,
             new_rule_label: String::new(),
@@ -371,6 +408,9 @@ impl CleanQueryApp {
             export_out_dir: "./output".to_string(),
             export_result: None,
             export_notice: None,
+            export_progress: None,
+            export_rx: None,
+            export_cancel_flag: None,
         }
     }
 
@@ -397,7 +437,7 @@ impl CleanQueryApp {
         }
     }
 
-    fn pick_and_load_file(&mut self) {
+    fn pick_and_load_file(&mut self, ctx: egui::Context) {
         if !self.is_template_ready() {
             self.ingest_status = "Please choose a Rule Template option in Step 1 first.".to_string();
             FormAudit::new(self.audit_sink.clone(), "IngestEngine")
@@ -417,18 +457,18 @@ impl CleanQueryApp {
             )
             .pick_file()
         {
-            self.load_file_from_path(path);
+            self.start_ingest_file(path, ctx);
         }
     }
 
-    fn load_sample_file(&mut self) {
+    fn load_sample_file(&mut self, ctx: egui::Context) {
         if !self.is_template_ready() {
             self.ingest_status = "Please choose a Rule Template option in Step 1 first.".to_string();
             return;
         }
         let sample = PathBuf::from("sample_data/orders_sample.csv");
         if sample.exists() {
-            self.load_file_from_path(sample);
+            self.start_ingest_file(sample, ctx);
         } else {
             self.ingest_status = "sample_data/orders_sample.csv not found in working directory.".to_string();
         }
@@ -452,136 +492,242 @@ impl CleanQueryApp {
         }
     }
 
-    fn load_file_from_path(&mut self, path: PathBuf) {
-        self.ingest_progress = 0.25;
-        let log = FormAudit::new(self.audit_sink.clone(), "IngestEngine");
-        match load_dataset(&path) {
-            Ok(ds) => {
-                self.ingest_progress = 0.75;
-                let default_casts = build_default_cast_rules(&ds);
+    fn cancel_ingest(&self) {
+        if let Some(flag) = &self.ingest_cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
 
-                if self.template_mode == TemplateMode::Existing && !ds.headers.is_empty() {
-                    if let Some((_, tpl)) = self.templates.get(self.selected_template_idx) {
-                        if !tpl.cast_rules.is_empty() {
-                            let mismatch = cleanquery_rules::check_template_compatibility(tpl, &ds.headers);
-                            if mismatch.has_mismatch() {
-                                log.warn(
-                                    ErrorCode::TemplateColumnMismatch,
-                                    format!(
-                                        "Column mismatch between template '{}' v{} and '{}'. Awaiting user decision.",
-                                        tpl.name, tpl.version, ds.file_name
-                                    ),
-                                );
-                                self.pending_mismatch = Some(PendingMismatch {
-                                    path,
-                                    dataset: ds,
-                                    template_index: self.selected_template_idx,
-                                    missing_from_file: mismatch.missing_from_file,
-                                    extra_in_file: mismatch.extra_in_file,
-                                });
-                                return;
+    fn start_ingest_file(&mut self, path: PathBuf, ctx: egui::Context) {
+        if let Some(prev) = &self.ingest_cancel_flag {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel_flag.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ingest_cancel_flag = Some(cancel_flag);
+        self.ingest_rx = Some(rx);
+        self.ingest_error = None;
+        self.ingest_progress = 0.01;
+        let file_label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let meta_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        self.ingest_status = format!("Starting streaming ingest for '{file_label}'...");
+        self.ingest_progress_info = Some(IngestProgressUpdate {
+            stage: "Stage 1/4 - Initializing Streaming Reader".to_string(),
+            detail: format!("Opening {file_label}..."),
+            percent: 0.01,
+            bytes_read: 0,
+            total_bytes: meta_len,
+            rows_parsed: 0,
+            elapsed_ms: 1,
+        });
+
+        let existing_tpl = if self.template_mode == TemplateMode::Existing {
+            self.templates.get(self.selected_template_idx).map(|(_, t)| t.clone())
+        } else {
+            None
+        };
+
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            match load_dataset_with_progress(&path, &worker_cancel, |p| {
+                let _ = tx.send(IngestWorkerMsg::Progress(p));
+                ctx.request_repaint();
+            }) {
+                Ok(ds) => {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(IngestWorkerMsg::Cancelled);
+                        ctx.request_repaint();
+                        return;
+                    }
+                    let mut pk_result = None;
+                    let mut rule_results = Vec::new();
+                    let mismatch = existing_tpl.as_ref().is_some_and(|tpl| {
+                        !tpl.cast_rules.is_empty()
+                            && !ds.headers.is_empty()
+                            && cleanquery_rules::check_template_compatibility(tpl, &ds.headers).has_mismatch()
+                    });
+                    if !mismatch && !ds.headers.is_empty() {
+                        let _ = tx.send(IngestWorkerMsg::Progress(IngestProgressUpdate {
+                            stage: "Stage 4/4 - Running Initial Primary Key & Rule Checks".to_string(),
+                            detail: format!("Checking {} rows...", ds.total_rows),
+                            percent: 0.93,
+                            bytes_read: ds.file_size_bytes,
+                            total_bytes: ds.file_size_bytes,
+                            rows_parsed: ds.total_rows,
+                            elapsed_ms: started.elapsed().as_millis().max(1) as u64,
+                        }));
+                        ctx.request_repaint();
+
+                        let pk_cols: Vec<String> = if let Some(tpl) = &existing_tpl {
+                            tpl.pk_columns
+                                .iter()
+                                .filter(|c| ds.headers.contains(*c))
+                                .cloned()
+                                .collect()
+                        } else {
+                            ds.headers.iter().take(1).cloned().collect()
+                        };
+                        if !pk_cols.is_empty() && !ds.rows.is_empty() {
+                            pk_result = Some(run_pk_check(&ds, &pk_cols));
+                        }
+                        if let Some(tpl) = &existing_tpl {
+                            if !tpl.custom_rules.is_empty() {
+                                rule_results = run_custom_rules(&ds, &tpl.custom_rules);
                             }
                         }
-                        let merged_casts: Vec<TypeCastRule> = default_casts
-                            .into_iter()
-                            .map(|cur| match tpl.cast_rules.iter().find(|r| r.column == cur.column) {
-                                Some(m) => {
-                                    let mut cloned = m.clone();
-                                    cloned.source_type = cur.source_type;
-                                    cloned
-                                }
-                                None => cur,
-                            })
-                            .collect();
-                        self.pk_columns = tpl.pk_columns.iter().filter(|c| ds.headers.contains(*c)).cloned().collect();
-                        self.dedup_policy = tpl.dedup_policy;
-                        self.custom_rules = tpl.custom_rules.clone();
-                        self.cast_rules = merged_casts;
-                        self.active_template_idx = Some(self.selected_template_idx);
                     }
-                } else if self.template_mode == TemplateMode::New && !ds.headers.is_empty() {
-                    let name = self.new_template_name.trim().to_string();
-                    let now = Utc::now().to_rfc3339();
-                    let pk = ds.headers.iter().take(1).cloned().collect::<Vec<_>>();
-                    let tpl = RuleTemplate {
-                        id: format!("tpl-{}", Utc::now().timestamp_millis()),
-                        name: name.clone(),
-                        version: 1,
-                        description: self.new_template_desc.trim().to_string(),
-                        created_at: now.clone(),
-                        updated_at: now,
-                        pk_columns: pk.clone(),
-                        dedup_policy: DedupPolicy::None,
-                        custom_rules: Vec::new(),
-                        cast_rules: default_casts.clone(),
-                    };
-                    let slug = slugify(&name);
-                    let tpl_path = PathBuf::from("templates").join(format!("{slug}.json"));
-                    let _ = save_template(&tpl_path, &tpl);
-                    self.templates.insert(0, (tpl_path, tpl));
-                    self.selected_template_idx = 0;
-                    self.active_template_idx = Some(0);
-                    self.template_mode = TemplateMode::Existing;
-                    self.new_template_name.clear();
-                    self.new_template_desc.clear();
-                    self.pk_columns = pk;
-                    self.dedup_policy = DedupPolicy::None;
-                    self.custom_rules = Vec::new();
-                    self.cast_rules = default_casts;
-                    log.action(format!("Created & saved new rule template '{name}' v1."));
-                } else {
-                    self.pk_columns = ds.headers.iter().take(1).cloned().collect();
-                    self.dedup_policy = DedupPolicy::None;
-                    self.custom_rules = Vec::new();
-                    self.cast_rules = default_casts;
-                    self.active_template_idx = None;
+                    let _ = tx.send(IngestWorkerMsg::Finished {
+                        path,
+                        dataset: ds,
+                        pk_result,
+                        rule_results,
+                    });
+                    ctx.request_repaint();
                 }
+                Err(e) => {
+                    if worker_cancel.load(Ordering::Relaxed) || e.to_string().contains("cancelled") {
+                        let _ = tx.send(IngestWorkerMsg::Cancelled);
+                    } else {
+                        let _ = tx.send(IngestWorkerMsg::Error(e.to_string()));
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
 
-                self.ingest_progress = 1.0;
-                self.ingest_status = format!(
-                    "Loaded '{}' — {} rows x {} cols ({})",
-                    ds.file_name, ds.total_rows, ds.headers.len(), ds.format.label
-                );
-                log.info(self.ingest_status.clone());
-                self.pk_result = if !self.pk_columns.is_empty() && !ds.rows.is_empty() {
-                    Some(run_pk_check(&ds, &self.pk_columns))
-                } else {
-                    None
-                };
-                self.rule_results = if !self.custom_rules.is_empty() {
-                    run_custom_rules(&ds, &self.custom_rules)
-                } else {
-                    Vec::new()
-                };
-                self.ingest_error = None;
-                self.active_path = Some(path);
-                self.dataset = Some(ds);
-                self.selected_cast_col_idx = 0;
-                self.cast_progress = None;
-                self.cast_dirty_since_apply = false;
-                self.cast_rx = None;
-                self.cast_cancel_flag = None;
-                self.new_rule_col_idx = 0;
-                self.export_result = None;
-                self.export_notice = None;
+    fn apply_loaded_dataset(
+        &mut self,
+        path: PathBuf,
+        ds: LoadedDataset,
+        pk_result: Option<PkCheckResult>,
+        rule_results: Vec<RuleCheckResult>,
+    ) {
+        let log = FormAudit::new(self.audit_sink.clone(), "IngestEngine");
+        let default_casts = build_default_cast_rules(&ds);
+
+        if self.template_mode == TemplateMode::Existing && !ds.headers.is_empty() {
+            if let Some((_, tpl)) = self.templates.get(self.selected_template_idx) {
+                if !tpl.cast_rules.is_empty() {
+                    let mismatch = cleanquery_rules::check_template_compatibility(tpl, &ds.headers);
+                    if mismatch.has_mismatch() {
+                        log.warn(
+                            ErrorCode::TemplateColumnMismatch,
+                            format!(
+                                "Column mismatch between template '{}' v{} and '{}'. Awaiting user decision.",
+                                tpl.name, tpl.version, ds.file_name
+                            ),
+                        );
+                        self.ingest_progress = 0.0;
+                        self.ingest_progress_info = None;
+                        self.ingest_status = "Column mismatch detected — choose action in modal.".to_string();
+                        self.pending_mismatch = Some(PendingMismatch {
+                            path,
+                            dataset: ds,
+                            template_index: self.selected_template_idx,
+                            missing_from_file: mismatch.missing_from_file,
+                            extra_in_file: mismatch.extra_in_file,
+                        });
+                        return;
+                    }
+                }
+                let merged_casts: Vec<TypeCastRule> = default_casts
+                    .into_iter()
+                    .map(|cur| match tpl.cast_rules.iter().find(|r| r.column == cur.column) {
+                        Some(m) => {
+                            let mut cloned = m.clone();
+                            cloned.source_type = cur.source_type;
+                            cloned
+                        }
+                        None => cur,
+                    })
+                    .collect();
+                self.pk_columns = tpl.pk_columns.iter().filter(|c| ds.headers.contains(*c)).cloned().collect();
+                self.dedup_policy = tpl.dedup_policy;
+                self.custom_rules = tpl.custom_rules.clone();
+                self.cast_rules = merged_casts;
+                self.active_template_idx = Some(self.selected_template_idx);
             }
-            Err(e) => {
-                let err_msg = format!("File integrity check failed — file not ingested: {e}");
-                self.ingest_progress = 0.0;
-                self.ingest_error = Some(err_msg.clone());
-                self.ingest_status = err_msg.clone();
-                self.dataset = None;
-                self.active_path = None;
-                self.pk_result = None;
-                self.rule_results.clear();
-                self.cast_progress = None;
-                self.cast_rx = None;
-                self.cast_cancel_flag = None;
-                self.export_result = None;
-                self.export_notice = None;
-                log.error(ErrorCode::IngestReadFailed, err_msg);
-            }
+        } else if self.template_mode == TemplateMode::New && !ds.headers.is_empty() {
+            let name = self.new_template_name.trim().to_string();
+            let now = Utc::now().to_rfc3339();
+            let pk = ds.headers.iter().take(1).cloned().collect::<Vec<_>>();
+            let tpl = RuleTemplate {
+                id: format!("tpl-{}", Utc::now().timestamp_millis()),
+                name: name.clone(),
+                version: 1,
+                description: self.new_template_desc.trim().to_string(),
+                created_at: now.clone(),
+                updated_at: now,
+                pk_columns: pk.clone(),
+                dedup_policy: DedupPolicy::None,
+                custom_rules: Vec::new(),
+                cast_rules: default_casts.clone(),
+            };
+            let slug = slugify(&name);
+            let tpl_path = PathBuf::from("templates").join(format!("{slug}.json"));
+            let _ = save_template(&tpl_path, &tpl);
+            self.templates.insert(0, (tpl_path, tpl));
+            self.selected_template_idx = 0;
+            self.active_template_idx = Some(0);
+            self.template_mode = TemplateMode::Existing;
+            self.new_template_name.clear();
+            self.new_template_desc.clear();
+            self.pk_columns = pk;
+            self.dedup_policy = DedupPolicy::None;
+            self.custom_rules = Vec::new();
+            self.cast_rules = default_casts;
+            log.action(format!("Created & saved new rule template '{name}' v1."));
+        } else {
+            self.pk_columns = ds.headers.iter().take(1).cloned().collect();
+            self.dedup_policy = DedupPolicy::None;
+            self.custom_rules = Vec::new();
+            self.cast_rules = default_casts;
+            self.active_template_idx = None;
         }
+
+        let elapsed_ms = self
+            .ingest_progress_info
+            .as_ref()
+            .map(|p| p.elapsed_ms)
+            .unwrap_or(1);
+        self.ingest_progress = 1.0;
+        self.ingest_status = format!(
+            "Loaded '{}' — {} rows x {} cols ({})",
+            ds.file_name, ds.total_rows, ds.headers.len(), ds.format.label
+        );
+        self.ingest_progress_info = Some(IngestProgressUpdate {
+            stage: "Ingestion Complete".to_string(),
+            detail: format!("{} rows x {} cols ({})", ds.total_rows, ds.headers.len(), ds.format.label),
+            percent: 1.0,
+            bytes_read: ds.file_size_bytes,
+            total_bytes: ds.file_size_bytes,
+            rows_parsed: ds.total_rows,
+            elapsed_ms,
+        });
+        log.info(self.ingest_status.clone());
+        self.pk_result = pk_result;
+        self.rule_results = rule_results;
+        self.ingest_error = None;
+        self.active_path = Some(path);
+        self.dataset = Some(Arc::new(ds));
+        self.selected_cast_col_idx = 0;
+        self.cast_progress = None;
+        self.cast_dirty_since_apply = false;
+        self.cast_rx = None;
+        self.cast_cancel_flag = None;
+        self.cached_transform = None;
+        self.new_rule_col_idx = 0;
+        self.export_result = None;
+        self.export_notice = None;
+        self.export_progress = None;
+        self.export_rx = None;
+        self.export_cancel_flag = None;
     }
 
     fn confirm_overwrite_template(&mut self) {
@@ -633,7 +779,11 @@ impl CleanQueryApp {
             mm.dataset.file_name, mm.dataset.total_rows, mm.dataset.headers.len()
         );
         self.active_path = Some(mm.path);
-        self.dataset = Some(mm.dataset);
+        self.dataset = Some(Arc::new(mm.dataset));
+        self.cached_transform = None;
+        self.cast_progress = None;
+        self.export_result = None;
+        self.export_progress = None;
     }
 
     fn sync_active_template(&mut self) {
@@ -649,6 +799,18 @@ impl CleanQueryApp {
         }
     }
 
+    fn current_transform_signature(&self, ds: &LoadedDataset) -> String {
+        format!(
+            "{}:{}:{}:{}:{:?}:{}",
+            ds.sha256,
+            ds.total_rows,
+            self.config.strict_mode,
+            self.pk_columns.join("|"),
+            self.dedup_policy,
+            serde_json::to_string(&self.cast_rules).unwrap_or_default()
+        )
+    }
+
     fn start_cast_apply(&mut self, ctx: egui::Context) {
         let Some(ds) = self.dataset.clone() else { return };
         if let Some(prev_flag) = &self.cast_cancel_flag {
@@ -657,11 +819,12 @@ impl CleanQueryApp {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel_flag.clone();
         let (tx, rx) = mpsc::channel();
+        let sig = self.current_transform_signature(&ds);
         let cast_rules = self.cast_rules.clone();
         let strict_mode = self.config.strict_mode;
         let pk_columns = self.pk_columns.clone();
         let dedup_policy = self.dedup_policy;
-        let max_ram_mb = self.config.max_ram_mb;
+        let max_ram_mb = self.config.max_ram_mb as usize;
         let audit_sink = self.audit_sink.clone();
 
         self.cast_dirty_since_apply = false;
@@ -685,7 +848,7 @@ impl CleanQueryApp {
                 max_ram_mb,
                 &worker_cancel,
                 |update| {
-                    let _ = tx.send(update);
+                    let _ = tx.send(CastWorkerMsg::Progress(update));
                     ctx.request_repaint();
                 },
             );
@@ -695,6 +858,10 @@ impl CleanQueryApp {
                 out.summary.rejected_rows,
                 out.summary.lossy_conversions
             ));
+            if !worker_cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(CastWorkerMsg::Finished(sig, Arc::new(out)));
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -704,11 +871,27 @@ impl CleanQueryApp {
         }
     }
 
-    fn run_export_pipeline(&mut self) {
-        let Some(src_path) = self.active_path.clone() else {
+    fn start_export_pipeline(&mut self, ctx: egui::Context) {
+        let Some(ds) = self.dataset.clone() else {
             self.export_notice = Some("Load a file first via File -> Ingest & Queue.".to_string());
             return;
         };
+        if let Some(prev) = &self.export_cancel_flag {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel_flag.clone();
+        let (tx, rx) = mpsc::channel();
+        self.export_cancel_flag = Some(cancel_flag);
+        self.export_rx = Some(rx);
+        self.export_notice = None;
+
+        let cur_sig = self.current_transform_signature(&ds);
+        let cached_out = self
+            .cached_transform
+            .as_ref()
+            .and_then(|(sig, out)| if *sig == cur_sig { Some(out.clone()) } else { None });
+
         let temp_tpl = RuleTemplate {
             id: "active-session".to_string(),
             name: self.active_template_label().unwrap_or_else(|| "Session Rules".to_string()),
@@ -721,29 +904,39 @@ impl CleanQueryApp {
             custom_rules: self.custom_rules.clone(),
             cast_rules: self.cast_rules.clone(),
         };
+        let cfg = self.config.clone();
+        let audit_sink = self.audit_sink.clone();
+        let pk_result = self.pk_result.clone();
+        let rule_results = self.rule_results.clone();
         let out_dir = PathBuf::from(&self.export_out_dir);
-        match run_pipeline(
-            &src_path,
-            &self.config,
-            self.audit_sink.clone(),
-            Some(&temp_tpl),
-            &out_dir,
-            &self.export_format,
-            false,
-        ) {
-            Ok(res) => {
-                self.export_notice = Some(format!(
-                    "Exported & SHA-256 verified '{}' ({} clean rows, {} rejected, {} deduped).",
-                    res.artifacts.cleaned_file.display(),
-                    res.cast_summary.clean_rows,
-                    res.cast_summary.rejected_rows,
-                    res.cast_summary.deduped_rows
-                ));
-                self.export_result = Some(res);
-            }
-            Err(e) => {
-                self.export_notice = Some(format!("Export blocked: {e}"));
-            }
+        let export_format = self.export_format.clone();
+
+        std::thread::spawn(move || {
+            let res = export_loaded_dataset_streaming(
+                &ds,
+                &cfg,
+                audit_sink,
+                Some(&temp_tpl),
+                cached_out.as_deref(),
+                pk_result,
+                rule_results,
+                &out_dir,
+                &export_format,
+                false,
+                &worker_cancel,
+                |p| {
+                    let _ = tx.send(ExportWorkerMsg::Progress(p));
+                    ctx.request_repaint();
+                },
+            );
+            let _ = tx.send(ExportWorkerMsg::Done(res.map_err(|e| e.to_string())));
+            ctx.request_repaint();
+        });
+    }
+
+    fn cancel_export_pipeline(&self) {
+        if let Some(flag) = &self.export_cancel_flag {
+            flag.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1117,15 +1310,19 @@ impl CleanQueryApp {
             ui.label(RichText::new("2. Select Input Data File").strong().color(EMERALD_DARK).size(fs + 2.0));
             ui.add_space(8.0);
             let ready = self.is_template_ready();
-            ui.add_enabled_ui(ready, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add(primary_button("Choose File...", scale)).clicked() {
-                        self.pick_and_load_file();
+            let is_ingesting = self.ingest_rx.is_some();
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(ready && !is_ingesting, |ui| {
+                    if ui.add(primary_button(if is_ingesting { "Ingesting File..." } else { "Choose File..." }, scale)).clicked() {
+                        self.pick_and_load_file(ui.ctx().clone());
                     }
                     if ui.add(secondary_button("Load Sample Dataset", scale)).clicked() {
-                        self.load_sample_file();
+                        self.load_sample_file(ui.ctx().clone());
                     }
                 });
+                if is_ingesting && ui.add(secondary_button("Cancel Ingest", scale)).clicked() {
+                    self.cancel_ingest();
+                }
             });
             ui.add_space(10.0);
             if ui.add(secondary_button("Generate All Sample Files (2,000 rows, Good & Bad)", scale)).clicked() {
@@ -1139,24 +1336,43 @@ impl CleanQueryApp {
             ui.add_space(16.0);
             ui.label(RichText::new("Ingestion Progress").strong().color(EMERALD_DARK));
             ui.add_space(4.0);
+            let pct_display = (self.ingest_progress * 100.0).clamp(0.0, 100.0);
             let bar_label = if self.ingest_progress >= 1.0 {
                 if let Some(ds) = &self.dataset {
                     format!("100% — {} rows x {} cols ({} bytes)", ds.total_rows, ds.headers.len(), ds.file_size_bytes)
                 } else {
                     "100% — Complete".to_string()
                 }
+            } else if let Some(ip) = &self.ingest_progress_info {
+                format!(
+                    "{:.0}% — {} ({:.1} / {:.1} MB, {} rows)",
+                    pct_display,
+                    ip.stage,
+                    ip.bytes_read as f64 / (1024.0 * 1024.0),
+                    ip.total_bytes as f64 / (1024.0 * 1024.0),
+                    ip.rows_parsed
+                )
             } else if self.ingest_progress > 0.0 {
-                format!("{:.0}% — Streaming & profiling...", self.ingest_progress * 100.0)
+                format!("{:.0}% — Streaming & profiling...", pct_display)
             } else {
                 "0% — Ready (select a file to begin ingestion)".to_string()
             };
             ui.add(
-                egui::ProgressBar::new(self.ingest_progress)
+                egui::ProgressBar::new(self.ingest_progress.clamp(0.0, 1.0))
                     .fill(EMERALD_PRIMARY)
                     .desired_width(ui.available_width().max(260.0))
                     .desired_height(22.0)
                     .text(bar_label),
             );
+            if let Some(ip) = &self.ingest_progress_info {
+                if is_ingesting || self.ingest_progress >= 1.0 {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&ip.detail).color(SLATE_MUTED));
+                        ui.monospace(format!("Elapsed: {}", format_duration_ms(ip.elapsed_ms)));
+                    });
+                }
+            }
 
             ui.add_space(12.0);
             if let Some(err) = &self.ingest_error {
@@ -1500,6 +1716,18 @@ impl CleanQueryApp {
             || self.cast_rules.iter().any(|r| r.enabled && (r.collapse_whitespace || !r.value_map.trim().is_empty()));
         let is_running = self.cast_progress.as_ref().map(|p| p.running).unwrap_or(false);
 
+        let default_err_col = self.cast_rules.iter().find_map(|r| {
+            if r.enabled && (r.fill_blanks || r.on_failure == OnCastFailure::DefaultValue) {
+                match validate_and_normalize_default(&r.default_value, r) {
+                    Err(err) => Some((r.column.clone(), err)),
+                    Ok(_) => None,
+                }
+            } else {
+                None
+            }
+        });
+        let can_apply = !is_running && default_err_col.is_none();
+
         egui::Frame::none()
             .fill(Color32::WHITE)
             .stroke(Stroke::new(1.5, EMERALD_ACCENT))
@@ -1519,7 +1747,7 @@ impl CleanQueryApp {
                     ui.label(format!(
                         "{total_rows} rows x {total_cols_ds} cols = {total_cells} cells ({active_rules_count} active rules)"
                     ));
-                    ui.add_enabled_ui(!is_running, |ui| {
+                    ui.add_enabled_ui(can_apply, |ui| {
                         if ui
                             .add(primary_button(
                                 if is_running { "Applying Rules..." } else { "Apply Rules to Data" },
@@ -1534,6 +1762,14 @@ impl CleanQueryApp {
                         self.cancel_cast_apply();
                     }
                 });
+
+                if let Some((col, err)) = &default_err_col {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        RED_TEXT,
+                        format!("⚠️ Cannot apply: Column '{col}' has invalid default value: {err}"),
+                    );
+                }
 
                 if self.cast_dirty_since_apply && !is_running && self.cast_progress.is_some() {
                     ui.add_space(4.0);
@@ -1653,6 +1889,7 @@ impl CleanQueryApp {
                 ui.label(RichText::new("Detected").strong().color(EMERALD_DARK));
                 ui.label(RichText::new("Target Type").strong().color(EMERALD_DARK));
                 ui.label(RichText::new("On Failure").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Fill Blanks").strong().color(EMERALD_DARK));
                 ui.label(RichText::new("Collapse Spaces").strong().color(EMERALD_DARK));
                 ui.label(RichText::new("Status").strong().color(EMERALD_DARK));
                 ui.end_row();
@@ -1701,6 +1938,9 @@ impl CleanQueryApp {
                                 }
                             }
                         });
+                    if ui.checkbox(&mut rule.fill_blanks, "Default").changed() {
+                        dirty = true;
+                    }
                     if ui.checkbox(&mut rule.collapse_whitespace, "2+ -> 1").changed() {
                         dirty = true;
                     }
@@ -1768,13 +2008,87 @@ impl CleanQueryApp {
                     dirty = true;
                 }
 
+                ui.add_space(6.0);
+                if ui.checkbox(&mut rule.fill_blanks, "Fill blank / empty rows with default value").changed() {
+                    dirty = true;
+                }
+                if rule.fill_blanks || rule.on_failure == OnCastFailure::DefaultValue {
+                    let hint = match rule.target_type {
+                        DataType::Int64 => "Whole numbers only (e.g. 0, -1, 42)",
+                        DataType::Float64 | DataType::Decimal => "Numbers or decimals (e.g. 0.00, 12.50, -3.25)",
+                        DataType::Date => "Date only in preferred format (e.g. 2026-01-15, no time)",
+                        DataType::Timestamp => "ISO/datetime string (e.g. 2026-01-15T00:00:00Z)",
+                        DataType::Boolean => "Boolean token (e.g. true or false)",
+                        DataType::String => "Text string (e.g. N/A or Unknown)",
+                    };
+                    let validation = validate_and_normalize_default(&rule.default_value, rule);
+                    egui::Frame::none()
+                        .fill(EMERALD_SOFT)
+                        .stroke(Stroke::new(1.0, EMERALD_LIGHT_BORDER))
+                        .inner_margin(egui::Margin::same(10.0))
+                        .rounding(Rounding::same(5.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Default Value:").strong());
+                                if ui.add(egui::TextEdit::singleline(&mut rule.default_value).desired_width(220.0)).changed() {
+                                    dirty = true;
+                                }
+                                ui.colored_label(SLATE_MUTED, format!("({hint})"));
+                            });
+                            match validation {
+                                Ok(norm) => {
+                                    ui.colored_label(EMERALD_DARK, format!("✓ Valid: applies as '{norm}'"));
+                                }
+                                Err(err) => {
+                                    ui.colored_label(RED_TEXT, format!("✗ Invalid: {err}"));
+                                }
+                            }
+                        });
+                }
+
+                if rule.target_type == DataType::Date {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Preferred Date Format:");
+                        egui::ComboBox::from_id_salt("pref_date_format_combo")
+                            .selected_text(&rule.date_format)
+                            .width(160.0)
+                            .show_ui(ui, |ui| {
+                                for fmt in [
+                                    "auto",
+                                    "YYYY-MM-DD",
+                                    "MM/DD/YYYY",
+                                    "DD/MM/YYYY",
+                                    "DD-MM-YYYY",
+                                    "MM-DD-YYYY",
+                                    "YYYY/MM/DD",
+                                    "DD MMM YYYY",
+                                ] {
+                                    if ui.selectable_value(&mut rule.date_format, fmt.to_string(), fmt).changed() {
+                                        dirty = true;
+                                    }
+                                }
+                            });
+                        ui.colored_label(SLATE_MUTED, "(strictly date-only, no time component)");
+                    });
+                }
+
                 if let Some(ds) = &self.dataset {
                     ui.add_space(10.0);
                     ui.label(RichText::new("Live Preview (first 6 rows)").strong());
                     for (ri, row) in ds.rows.iter().take(6).enumerate() {
                         let raw = row.get(self.selected_cast_col_idx).map(|s| s.as_str()).unwrap_or("");
                         let out = apply_cast_to_cell(raw, rule);
-                        ui.monospace(format!("Row {}: '{}' -> '{}'{}", ri + 2, raw, out.value, if out.lossy { " (lossy)" } else { "" }));
+                        let tag = if out.blank_filled {
+                            " (blank filled)"
+                        } else if out.lossy {
+                            " (lossy)"
+                        } else if !out.ok {
+                            " (failed)"
+                        } else {
+                            ""
+                        };
+                        ui.monospace(format!("Row {}: '{}' -> '{}'{}", ri + 2, raw, out.value, tag));
                     }
                 }
             }
@@ -1789,34 +2103,66 @@ impl CleanQueryApp {
     fn render_export_body(&mut self, ui: &mut egui::Ui) {
         let scale = self.config.ui_button_scale;
         self.draw_active_file_strip(ui);
-        let Some(ds) = &self.dataset else {
+        let Some(ds) = self.dataset.clone() else {
             ui.label("No active file loaded. Open File -> Ingest & Queue from the top menu.");
             return;
         };
-        let preview = execute_transform(
-            ds,
-            &self.cast_rules,
-            self.config.strict_mode,
-            &self.pk_columns,
-            self.dedup_policy,
-            false,
-        );
+
+        let cur_sig = self.current_transform_signature(&ds);
+        let cached_opt = self
+            .cached_transform
+            .as_ref()
+            .and_then(|(sig, out)| if *sig == cur_sig { Some(out.clone()) } else { None });
+        let is_exporting = self.export_progress.as_ref().map(|p| p.running).unwrap_or(false);
+        let is_preparing = self.cast_progress.as_ref().map(|p| p.running).unwrap_or(false);
+
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(EMERALD_DARK, RichText::new(format!("Clean Ready: {}", preview.summary.clean_rows)).strong());
-                ui.colored_label(RED_TEXT, RichText::new(format!("Rejected: {}", preview.summary.rejected_rows)).strong());
-                ui.label(format!("Deduped: {}", preview.summary.deduped_rows));
-                ui.colored_label(AMBER_TEXT, format!("Lossy: {}", preview.summary.lossy_conversions));
-            });
-            if !preview.summary.unacknowledged_lossy_columns.is_empty() {
-                ui.colored_label(
-                    RED_TEXT,
-                    format!(
-                        "Approval required in Validation -> Schema & Type Casting for lossy columns: {}",
-                        preview.summary.unacknowledged_lossy_columns.join(", ")
-                    ),
-                );
+            if let Some(preview) = &cached_opt {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(EMERALD_DARK, RichText::new(format!("Clean Ready: {}", preview.summary.clean_rows)).strong());
+                    ui.colored_label(RED_TEXT, RichText::new(format!("Rejected: {}", preview.summary.rejected_rows)).strong());
+                    ui.label(format!("Deduped: {}", preview.summary.deduped_rows));
+                    ui.colored_label(AMBER_TEXT, format!("Lossy: {}", preview.summary.lossy_conversions));
+                    ui.label(RichText::new("(Cached from Schema & Cast — instant export ready)").color(SLATE_MUTED).italics());
+                });
+                if !preview.summary.unacknowledged_lossy_columns.is_empty() {
+                    ui.colored_label(
+                        RED_TEXT,
+                        format!(
+                            "Approval required in Validation -> Schema & Type Casting for lossy columns: {}",
+                            preview.summary.unacknowledged_lossy_columns.join(", ")
+                        ),
+                    );
+                }
+            } else {
+                egui::Frame::none()
+                    .fill(AMBER_BG)
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(252, 211, 77)))
+                    .inner_margin(egui::Margin::same(10.0))
+                    .rounding(Rounding::same(5.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                AMBER_TEXT,
+                                "Transform preview not cached yet for current rules (skipped per-frame work to prevent UI hang).",
+                            );
+                            if !is_preparing && ui.add(secondary_button("Prepare Summary Preview", scale)).clicked() {
+                                self.start_cast_apply(ui.ctx().clone());
+                            }
+                        });
+                        if let Some(cp) = &self.cast_progress {
+                            if cp.running {
+                                ui.add(
+                                    egui::ProgressBar::new(cp.percent.clamp(0.0, 1.0))
+                                        .fill(EMERALD_PRIMARY)
+                                        .desired_width(ui.available_width().max(240.0))
+                                        .text(format!("{} — {:.0}% ({}/{})", cp.stage, cp.percent * 100.0, cp.rows_processed, cp.total_rows)),
+                                );
+                            }
+                        }
+                    });
             }
+
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Output Format (any input → any output):");
@@ -1851,6 +2197,13 @@ impl CleanQueryApp {
                         }
                     });
             });
+            if self.export_format == "xlsx" {
+                ui.label(
+                    RichText::new("Large Excel exports (>1,048,575 rows) auto-split cleanly across Data_1, Data_2, ... tabs in constant-memory mode.")
+                        .color(SLATE_MUTED)
+                        .small(),
+                );
+            }
             ui.horizontal(|ui| {
                 ui.label("Output Dir:");
                 ui.add(egui::TextEdit::singleline(&mut self.export_out_dir).desired_width(380.0));
@@ -1861,9 +2214,69 @@ impl CleanQueryApp {
                 }
             });
             ui.add_space(12.0);
-            if ui.add(primary_button("Export Cleaned File (Atomic + SHA-256)", scale)).clicked() {
-                self.run_export_pipeline();
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!is_exporting, |ui| {
+                    if ui
+                        .add(primary_button(
+                            if is_exporting { "Streaming Export..." } else { "Export Cleaned File (Atomic + SHA-256)" },
+                            scale,
+                        ))
+                        .clicked()
+                    {
+                        self.start_export_pipeline(ui.ctx().clone());
+                    }
+                });
+                if is_exporting && ui.add(secondary_button("Cancel Export", scale)).clicked() {
+                    self.cancel_export_pipeline();
+                }
+            });
+
+            if let Some(ep) = &self.export_progress {
+                ui.add_space(10.0);
+                let bg = if ep.failed {
+                    Color32::from_rgb(254, 242, 242)
+                } else if ep.cancelled {
+                    AMBER_BG
+                } else {
+                    EMERALD_SOFT
+                };
+                egui::Frame::none()
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0, if ep.failed { RED_TEXT } else { EMERALD_LIGHT_BORDER }))
+                    .inner_margin(egui::Margin::same(10.0))
+                    .rounding(Rounding::same(5.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&ep.stage).strong().color(SLATE_TEXT));
+                            ui.monospace(format!("{:.0}% ({}/{} rows)", ep.percent * 100.0, ep.rows_written, ep.total_rows));
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::ProgressBar::new(ep.percent.clamp(0.0, 1.0))
+                                .fill(if ep.failed { RED_TEXT } else { EMERALD_PRIMARY })
+                                .desired_width(ui.available_width().max(260.0))
+                                .desired_height(20.0)
+                                .text(format!("{:.0}% — {:.1} MB written", ep.percent * 100.0, ep.bytes_written as f64 / (1024.0 * 1024.0))),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(&ep.detail);
+                        let eta_label = if ep.running {
+                            ep.eta_ms.map(format_duration_ms).unwrap_or_else(|| "Calculating...".to_string())
+                        } else {
+                            format_duration_ms(ep.elapsed_ms)
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.monospace(format!("Elapsed: {}", format_duration_ms(ep.elapsed_ms)));
+                            ui.monospace(format!(
+                                "{}: {}",
+                                if ep.running { "Approx Remaining" } else { "Total Time" },
+                                eta_label
+                            ));
+                            ui.monospace(format!("Speed: {} rows/s", ep.rows_per_sec));
+                        });
+                    });
             }
+
             if let Some(msg) = &self.export_notice {
                 ui.add_space(10.0);
                 ui.label(RichText::new(msg).color(EMERALD_DARK).strong());
@@ -2193,13 +2606,97 @@ impl CleanQueryApp {
 
 impl eframe::App for CleanQueryApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut finished_ingest = false;
+        let mut completed_ingest: Option<(PathBuf, LoadedDataset, Option<PkCheckResult>, Vec<RuleCheckResult>)> = None;
+        let mut err_ingest: Option<String> = None;
+        let mut cancelled_ingest = false;
+        if let Some(rx) = &self.ingest_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(IngestWorkerMsg::Progress(p)) => {
+                        self.ingest_progress = p.percent.clamp(0.0, 0.99);
+                        self.ingest_status = format!("{} — {}", p.stage, p.detail);
+                        self.ingest_progress_info = Some(p);
+                    }
+                    Ok(IngestWorkerMsg::Finished { path, dataset, pk_result, rule_results }) => {
+                        completed_ingest = Some((path, dataset, pk_result, rule_results));
+                        finished_ingest = true;
+                    }
+                    Ok(IngestWorkerMsg::Cancelled) => {
+                        cancelled_ingest = true;
+                        finished_ingest = true;
+                    }
+                    Ok(IngestWorkerMsg::Error(e)) => {
+                        err_ingest = Some(e);
+                        finished_ingest = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        finished_ingest = true;
+                        break;
+                    }
+                }
+            }
+            if !finished_ingest {
+                ctx.request_repaint();
+            }
+        }
+        if finished_ingest {
+            self.ingest_rx = None;
+            self.ingest_cancel_flag = None;
+            if let Some((path, ds, pk_result, rule_results)) = completed_ingest {
+                self.apply_loaded_dataset(path, ds, pk_result, rule_results);
+            } else if cancelled_ingest {
+                self.ingest_progress = 0.0;
+                self.ingest_progress_info = None;
+                self.ingest_error = None;
+                self.ingest_status = "Ingestion cancelled by operator.".to_string();
+                FormAudit::new(self.audit_sink.clone(), "IngestEngine")
+                    .warn(ErrorCode::IngestReadFailed, "Ingestion cancelled by operator.");
+            } else if let Some(e) = err_ingest {
+                let err_msg = format!("File integrity check failed — file not ingested: {e}");
+                self.ingest_progress = 0.0;
+                self.ingest_progress_info = None;
+                self.ingest_error = Some(err_msg.clone());
+                self.ingest_status = err_msg.clone();
+                self.dataset = None;
+                self.active_path = None;
+                self.pk_result = None;
+                self.rule_results.clear();
+                self.cast_progress = None;
+                self.cast_rx = None;
+                self.cast_cancel_flag = None;
+                self.cached_transform = None;
+                self.export_result = None;
+                self.export_notice = None;
+                self.export_progress = None;
+                self.export_rx = None;
+                self.export_cancel_flag = None;
+                FormAudit::new(self.audit_sink.clone(), "IngestEngine")
+                    .error(ErrorCode::IngestReadFailed, err_msg);
+            }
+        }
+
         let mut finished_cast = false;
         if let Some(rx) = &self.cast_rx {
-            while let Ok(msg) = rx.try_recv() {
-                if !msg.running {
-                    finished_cast = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(CastWorkerMsg::Progress(p)) => {
+                        if p.cancelled || p.aborted {
+                            finished_cast = true;
+                        }
+                        self.cast_progress = Some(p);
+                    }
+                    Ok(CastWorkerMsg::Finished(sig, out)) => {
+                        self.cached_transform = Some((sig, out));
+                        finished_cast = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        finished_cast = true;
+                        break;
+                    }
                 }
-                self.cast_progress = Some(msg);
             }
             if !finished_cast {
                 ctx.request_repaint();
@@ -2208,6 +2705,58 @@ impl eframe::App for CleanQueryApp {
         if finished_cast {
             self.cast_rx = None;
             self.cast_cancel_flag = None;
+        }
+
+        let mut finished_export = false;
+        if let Some(rx) = &self.export_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ExportWorkerMsg::Progress(p)) => {
+                        self.export_progress = Some(p);
+                    }
+                    Ok(ExportWorkerMsg::Done(res)) => {
+                        finished_export = true;
+                        match res {
+                            Ok(r) => {
+                                self.export_notice = Some(format!(
+                                    "Exported & SHA-256 verified '{}' ({} clean rows, {} rejected, {} deduped).",
+                                    r.artifacts.cleaned_file.display(),
+                                    r.cast_summary.clean_rows,
+                                    r.cast_summary.rejected_rows,
+                                    r.cast_summary.deduped_rows
+                                ));
+                                self.export_result = Some(r);
+                            }
+                            Err(e) => {
+                                self.export_notice = Some(format!("Export blocked: {e}"));
+                                if let Some(ep) = &mut self.export_progress {
+                                    ep.running = false;
+                                    if e.contains("cancelled") {
+                                        ep.cancelled = true;
+                                        ep.stage = "Cancelled by Operator".to_string();
+                                    } else {
+                                        ep.failed = true;
+                                        ep.stage = "Export Blocked / Failed".to_string();
+                                    }
+                                    ep.detail = e;
+                                }
+                            }
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        finished_export = true;
+                        break;
+                    }
+                }
+            }
+            if !finished_export {
+                ctx.request_repaint();
+            }
+        }
+        if finished_export {
+            self.export_rx = None;
+            self.export_cancel_flag = None;
         }
 
         self.draw_menu_bar(ctx);
