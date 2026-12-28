@@ -22,6 +22,8 @@ use cleanquery_formats::LoadedDataset;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TemplateMismatch {
@@ -577,6 +579,397 @@ pub fn execute_transform(
 
     let summary = CastSummary {
         total_rows: dataset.rows.len(),
+        clean_rows: clean_rows.len(),
+        rejected_rows: rejected_rows.len(),
+        deduped_rows,
+        coerced_nulls,
+        defaulted_cells,
+        lossy_conversions,
+        lossy_by_column,
+        unacknowledged_lossy_columns,
+        column_errors,
+        aborted_at_row,
+        abort_reason,
+    };
+
+    TransformOutput {
+        clean_rows,
+        rejected_rows,
+        summary,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CastProgressUpdate {
+    pub running: bool,
+    pub cancelled: bool,
+    pub aborted: bool,
+    pub stage: String,
+    pub detail: String,
+    pub percent: f32,
+    pub rows_processed: usize,
+    pub total_rows: usize,
+    pub current_batch: usize,
+    pub total_batches: usize,
+    pub active_column: String,
+    pub elapsed_ms: u64,
+    pub eta_ms: Option<u64>,
+    pub rows_per_sec: u64,
+    pub clean_rows: usize,
+    pub rejected_rows: usize,
+    pub coerced_nulls: usize,
+    pub defaulted_cells: usize,
+    pub lossy_conversions: usize,
+    pub deduped_rows: usize,
+    pub is_memory_expensive: bool,
+}
+
+pub fn execute_transform_with_progress<F>(
+    dataset: &LoadedDataset,
+    cast_rules: &[TypeCastRule],
+    strict_mode: bool,
+    pk_columns: &[String],
+    dedup_policy: DedupPolicy,
+    force_allow_lossy: bool,
+    max_ram_mb: usize,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> TransformOutput
+where
+    F: FnMut(CastProgressUpdate),
+{
+    let start = Instant::now();
+    let total_rows = dataset.rows.len();
+    let total_cols = dataset.headers.len().max(1);
+    let total_cells = total_rows * total_cols;
+    let has_dedup = dedup_policy != DedupPolicy::None && !pk_columns.is_empty();
+    let is_memory_expensive = total_cells >= 25_000
+        || total_rows >= 3_000
+        || dataset.file_size_bytes >= 2 * 1024 * 1024
+        || cast_rules
+            .iter()
+            .any(|r| r.enabled && (r.collapse_whitespace || !r.value_map.trim().is_empty()));
+
+    let target_chunks = if is_memory_expensive { 24 } else { 8 };
+    let ram_cap = ((max_ram_mb.max(256) * 1024) / (total_cols * 4)).clamp(250, 2500);
+    let batch_size = if total_rows == 0 {
+        1
+    } else {
+        (total_rows.div_ceil(target_chunks)).clamp(25, ram_cap)
+    };
+    let total_batches = total_rows.div_ceil(batch_size).max(1);
+
+    let mut unacknowledged_lossy_columns = Vec::new();
+    for r in cast_rules {
+        if r.enabled && lossy_warning(r.source_type, r.target_type).is_some() {
+            let approved = force_allow_lossy || (r.allow_lossy && !r.lossy_reason.trim().is_empty());
+            if !approved {
+                unacknowledged_lossy_columns.push(r.column.clone());
+            }
+        }
+    }
+
+    let pk_idxs: Vec<usize> = pk_columns
+        .iter()
+        .filter_map(|c| dataset.headers.iter().position(|h| h == c))
+        .collect();
+
+    on_progress(CastProgressUpdate {
+        running: true,
+        cancelled: false,
+        aborted: false,
+        stage: if has_dedup {
+            "Stage 1/3 - Preparing Rule Index & PK Lookup".to_string()
+        } else {
+            "Stage 1/2 - Preparing Rule Index".to_string()
+        },
+        detail: format!(
+            "Indexing {} active rule(s) across {} rows ({} cells) in batches of {} rows...",
+            cast_rules.iter().filter(|r| r.enabled).count(),
+            total_rows,
+            total_cells,
+            batch_size
+        ),
+        percent: 0.03,
+        rows_processed: 0,
+        total_rows,
+        current_batch: 0,
+        total_batches,
+        active_column: dataset.headers.first().cloned().unwrap_or_default(),
+        elapsed_ms: start.elapsed().as_millis().max(1) as u64,
+        eta_ms: None,
+        rows_per_sec: 0,
+        clean_rows: 0,
+        rejected_rows: 0,
+        coerced_nulls: 0,
+        defaulted_cells: 0,
+        lossy_conversions: 0,
+        deduped_rows: 0,
+        is_memory_expensive,
+    });
+
+    let mut key_counts: HashMap<String, usize> = HashMap::new();
+    let mut last_index: HashMap<String, usize> = HashMap::new();
+    if has_dedup && !pk_idxs.is_empty() {
+        for (i, row) in dataset.rows.iter().enumerate() {
+            let key = pk_idxs
+                .iter()
+                .map(|c| row.get(*c).map(|s| s.trim()).unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("|");
+            *key_counts.entry(key.clone()).or_insert(0) += 1;
+            last_index.insert(key, i);
+        }
+    }
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    let mut clean_rows = Vec::new();
+    let mut rejected_rows = Vec::new();
+    let mut coerced_nulls = 0usize;
+    let mut defaulted_cells = 0usize;
+    let mut deduped_rows = 0usize;
+    let mut lossy_conversions = 0usize;
+    let mut lossy_by_column: BTreeMap<String, usize> = BTreeMap::new();
+    let mut column_errors: BTreeMap<String, usize> = BTreeMap::new();
+    let mut aborted_at_row = None;
+    let mut abort_reason = None;
+    let mut was_cancelled = false;
+
+    for batch_idx in 0..total_batches {
+        if cancel_flag.load(Ordering::Relaxed) {
+            was_cancelled = true;
+            let processed = (batch_idx * batch_size).min(total_rows);
+            let elapsed_ms = start.elapsed().as_millis().max(1) as u64;
+            on_progress(CastProgressUpdate {
+                running: false,
+                cancelled: true,
+                aborted: false,
+                stage: "Cancelled by Operator".to_string(),
+                detail: format!("Stopped at Batch {}/{} (row {} of {}).", batch_idx + 1, total_batches, processed, total_rows),
+                percent: if total_rows > 0 { processed as f32 / total_rows as f32 } else { 0.0 },
+                rows_processed: processed,
+                total_rows,
+                current_batch: batch_idx + 1,
+                total_batches,
+                active_column: "-".to_string(),
+                elapsed_ms,
+                eta_ms: Some(0),
+                rows_per_sec: (processed as u64 * 1000) / elapsed_ms.max(1),
+                clean_rows: clean_rows.len(),
+                rejected_rows: rejected_rows.len(),
+                coerced_nulls,
+                defaulted_cells,
+                lossy_conversions,
+                deduped_rows,
+                is_memory_expensive,
+            });
+            break;
+        }
+
+        let b_start = batch_idx * batch_size;
+        let b_end = ((batch_idx + 1) * batch_size).min(total_rows);
+        let mut last_col = dataset.headers.first().cloned().unwrap_or_default();
+
+        for r_idx in b_start..b_end {
+            let row = &dataset.rows[r_idx];
+            let row_num = r_idx + 2;
+
+            if has_dedup && !pk_idxs.is_empty() {
+                let key = pk_idxs
+                    .iter()
+                    .map(|c| row.get(*c).map(|s| s.trim()).unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                let count = *key_counts.get(&key).unwrap_or(&0);
+                let skip_dup = match dedup_policy {
+                    DedupPolicy::KeepFirst => !seen_keys.insert(key),
+                    DedupPolicy::KeepLast => last_index.get(&key).copied().unwrap_or(r_idx) != r_idx,
+                    DedupPolicy::QuarantineAllDups => count > 1,
+                    DedupPolicy::None => false,
+                };
+                if skip_dup {
+                    deduped_rows += 1;
+                    rejected_rows.push(RejectedRow {
+                        row_num,
+                        reason: format!("Duplicate primary key ({dedup_policy:?})"),
+                        row: row.clone(),
+                    });
+                    continue;
+                }
+            }
+
+            let mut out_row = row.clone();
+            let mut reject_reason: Option<String> = None;
+
+            for (ci, rule) in cast_rules.iter().enumerate() {
+                if !rule.enabled {
+                    continue;
+                }
+                last_col = rule.column.clone();
+                let raw = row.get(ci).map(|s| s.as_str()).unwrap_or("");
+                let res = apply_cast_to_cell(raw, rule);
+                if res.ok {
+                    if res.lossy {
+                        lossy_conversions += 1;
+                        *lossy_by_column.entry(rule.column.clone()).or_insert(0) += 1;
+                    }
+                    if let Some(slot) = out_row.get_mut(ci) {
+                        *slot = res.value;
+                    }
+                } else {
+                    *column_errors.entry(rule.column.clone()).or_insert(0) += 1;
+                    if strict_mode || rule.on_failure == OnCastFailure::AbortRun {
+                        aborted_at_row = Some(row_num);
+                        abort_reason = Some(format!("Column '{}' failed cast: {}", rule.column, res.reason));
+                        break;
+                    }
+                    match rule.on_failure {
+                        OnCastFailure::CoerceNull => {
+                            coerced_nulls += 1;
+                            if let Some(slot) = out_row.get_mut(ci) { *slot = String::new(); }
+                        }
+                        OnCastFailure::DefaultValue => {
+                            defaulted_cells += 1;
+                            if let Some(slot) = out_row.get_mut(ci) { *slot = rule.default_value.clone(); }
+                        }
+                        OnCastFailure::RejectRow => {
+                            reject_reason = Some(format!("Column '{}': {}", rule.column, res.reason));
+                        }
+                        OnCastFailure::KeepRaw | OnCastFailure::AbortRun => {}
+                    }
+                }
+            }
+
+            if aborted_at_row.is_some() {
+                break;
+            }
+            if let Some(reason) = reject_reason {
+                rejected_rows.push(RejectedRow { row_num, reason, row: row.clone() });
+            } else {
+                clean_rows.push(out_row);
+            }
+        }
+
+        let processed = if let Some(ab_row) = aborted_at_row {
+            ab_row.saturating_sub(2)
+        } else {
+            b_end
+        };
+        let elapsed_ms = start.elapsed().as_millis().max(1) as u64;
+        let rows_per_sec = (processed as u64 * 1000) / elapsed_ms.max(1);
+        let eta_ms = if processed > 0 && processed < total_rows && aborted_at_row.is_none() {
+            let remaining_rows = (total_rows - processed) as u64;
+            Some((remaining_rows * elapsed_ms) / (processed as u64).max(1))
+        } else {
+            Some(0)
+        };
+        let frac = if total_rows > 0 {
+            (0.05 + (processed as f32 / total_rows as f32) * 0.93).min(0.98)
+        } else {
+            0.98
+        };
+
+        if aborted_at_row.is_some() {
+            on_progress(CastProgressUpdate {
+                running: false,
+                cancelled: false,
+                aborted: true,
+                stage: format!("Aborted at Row {}", aborted_at_row.unwrap_or(0)),
+                detail: abort_reason.clone().unwrap_or_default(),
+                percent: frac,
+                rows_processed: processed,
+                total_rows,
+                current_batch: batch_idx + 1,
+                total_batches,
+                active_column: last_col,
+                elapsed_ms,
+                eta_ms: Some(0),
+                rows_per_sec,
+                clean_rows: clean_rows.len(),
+                rejected_rows: rejected_rows.len(),
+                coerced_nulls,
+                defaulted_cells,
+                lossy_conversions,
+                deduped_rows,
+                is_memory_expensive,
+            });
+            break;
+        }
+
+        on_progress(CastProgressUpdate {
+            running: true,
+            cancelled: false,
+            aborted: false,
+            stage: if has_dedup {
+                "Stage 2/3 - Casting, Whitespace & Deduplication".to_string()
+            } else {
+                "Stage 2/2 - Casting & Whitespace Normalization".to_string()
+            },
+            detail: format!(
+                "Batch {}/{} · Rows {}..{} of {} (Column focus: {})",
+                batch_idx + 1,
+                total_batches,
+                b_start + 1,
+                b_end,
+                total_rows,
+                last_col
+            ),
+            percent: frac,
+            rows_processed: processed,
+            total_rows,
+            current_batch: batch_idx + 1,
+            total_batches,
+            active_column: last_col,
+            elapsed_ms,
+            eta_ms,
+            rows_per_sec,
+            clean_rows: clean_rows.len(),
+            rejected_rows: rejected_rows.len(),
+            coerced_nulls,
+            defaulted_cells,
+            lossy_conversions,
+            deduped_rows,
+            is_memory_expensive,
+        });
+    }
+
+    if !was_cancelled && aborted_at_row.is_none() {
+        let elapsed_ms = start.elapsed().as_millis().max(1) as u64;
+        let rows_per_sec = (total_rows as u64 * 1000) / elapsed_ms.max(1);
+        on_progress(CastProgressUpdate {
+            running: false,
+            cancelled: false,
+            aborted: false,
+            stage: "Completed - Schema & Casting Applied".to_string(),
+            detail: format!(
+                "Processed {} rows ({} cells) across {} batch(es). Clean: {} · Rejected: {}.",
+                total_rows,
+                total_cells,
+                total_batches,
+                clean_rows.len(),
+                rejected_rows.len()
+            ),
+            percent: 1.0,
+            rows_processed: total_rows,
+            total_rows,
+            current_batch: total_batches,
+            total_batches,
+            active_column: "All columns complete".to_string(),
+            elapsed_ms,
+            eta_ms: Some(0),
+            rows_per_sec,
+            clean_rows: clean_rows.len(),
+            rejected_rows: rejected_rows.len(),
+            coerced_nulls,
+            defaulted_cells,
+            lossy_conversions,
+            deduped_rows,
+            is_memory_expensive,
+        });
+    }
+
+    let summary = CastSummary {
+        total_rows,
         clean_rows: clean_rows.len(),
         rejected_rows: rejected_rows.len(),
         deduped_rows,

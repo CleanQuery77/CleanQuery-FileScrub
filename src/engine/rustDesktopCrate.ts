@@ -5,6 +5,8 @@ name = "cleanquery-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+description = "High-speed local data quality, schema casting, and audit workbench"
 
 [[bin]]
 name = "cleanquery-filescrub-desktop"
@@ -27,6 +29,36 @@ eframe.workspace = true
 egui.workspace = true
 image.workspace = true
 rfd.workspace = true
+
+[package.metadata.packager]
+product-name = "CleanQuery-FileScrub"
+identifier = "com.cleanquery.filescrub"
+out-dir = "../../dist"
+binaries-dir = "../../target/release"
+before-packaging-command = "cargo build --release --workspace"
+icons = ["assets/icon.png"]
+resources = [
+  "../../cleanquery-filescrub.toml",
+  "../../sample_data",
+  "../../templates",
+]
+
+[[package.metadata.packager.binaries]]
+path = "cleanquery-filescrub-desktop"
+main = true
+
+[[package.metadata.packager.binaries]]
+path = "cleanquery-filescrub"
+main = false
+
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"
+
+[package.metadata.packager.wix]
+languages = ["en-US"]
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
 `,
     'crates/cleanquery-desktop/src/main.rs': `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -82,8 +114,8 @@ use cleanquery_engine::{
 };
 use cleanquery_formats::{load_dataset, LoadedDataset};
 use cleanquery_rules::{
-    apply_cast_to_cell, execute_transform, lossy_warning, run_custom_rules, run_pk_check,
-    PkCheckResult, RuleCheckResult,
+    apply_cast_to_cell, execute_transform, execute_transform_with_progress, lossy_warning,
+    run_custom_rules, run_pk_check, CastProgressUpdate, PkCheckResult, RuleCheckResult,
 };
 use eframe::egui::{
     self, Color32, FontId, Pos2, Rect, RichText, Rounding, Stroke, TextStyle, TextureHandle,
@@ -91,6 +123,8 @@ use eframe::egui::{
 };
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 
 // CleanQuery-FileScrub Emerald Green Brand Palette
@@ -243,6 +277,10 @@ pub struct CleanQueryApp {
     rule_results: Vec<RuleCheckResult>,
     cast_rules: Vec<TypeCastRule>,
     selected_cast_col_idx: usize,
+    cast_progress: Option<CastProgressUpdate>,
+    cast_dirty_since_apply: bool,
+    cast_rx: Option<mpsc::Receiver<CastProgressUpdate>>,
+    cast_cancel_flag: Option<Arc<AtomicBool>>,
 
     // New Rule Form Inputs
     new_rule_col_idx: usize,
@@ -313,6 +351,10 @@ impl CleanQueryApp {
             rule_results: Vec::new(),
             cast_rules: Vec::new(),
             selected_cast_col_idx: 0,
+            cast_progress: None,
+            cast_dirty_since_apply: false,
+            cast_rx: None,
+            cast_cancel_flag: None,
             new_rule_col_idx: 0,
             new_rule_type: ValidationRuleType::NotNull,
             new_rule_label: String::new(),
@@ -515,6 +557,10 @@ impl CleanQueryApp {
                 self.active_path = Some(path);
                 self.dataset = Some(ds);
                 self.selected_cast_col_idx = 0;
+                self.cast_progress = None;
+                self.cast_dirty_since_apply = false;
+                self.cast_rx = None;
+                self.cast_cancel_flag = None;
                 self.new_rule_col_idx = 0;
                 self.export_result = None;
                 self.export_notice = None;
@@ -528,6 +574,9 @@ impl CleanQueryApp {
                 self.active_path = None;
                 self.pk_result = None;
                 self.rule_results.clear();
+                self.cast_progress = None;
+                self.cast_rx = None;
+                self.cast_cancel_flag = None;
                 self.export_result = None;
                 self.export_notice = None;
                 log.error(ErrorCode::IngestReadFailed, err_msg);
@@ -597,6 +646,61 @@ impl CleanQueryApp {
                 tpl.cast_rules = self.cast_rules.clone();
                 let _ = save_template(path, tpl);
             }
+        }
+    }
+
+    fn start_cast_apply(&mut self, ctx: egui::Context) {
+        let Some(ds) = self.dataset.clone() else { return };
+        if let Some(prev_flag) = &self.cast_cancel_flag {
+            prev_flag.store(true, Ordering::Relaxed);
+        }
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel_flag.clone();
+        let (tx, rx) = mpsc::channel();
+        let cast_rules = self.cast_rules.clone();
+        let strict_mode = self.config.strict_mode;
+        let pk_columns = self.pk_columns.clone();
+        let dedup_policy = self.dedup_policy;
+        let max_ram_mb = self.config.max_ram_mb;
+        let audit_sink = self.audit_sink.clone();
+
+        self.cast_dirty_since_apply = false;
+        self.cast_cancel_flag = Some(cancel_flag);
+        self.cast_rx = Some(rx);
+
+        FormAudit::new(audit_sink.clone(), "SchemaCast").info(format!(
+            "Started chunked schema & type casting across {} rows ({} columns).",
+            ds.total_rows,
+            ds.headers.len()
+        ));
+
+        std::thread::spawn(move || {
+            let out = execute_transform_with_progress(
+                &ds,
+                &cast_rules,
+                strict_mode,
+                &pk_columns,
+                dedup_policy,
+                false,
+                max_ram_mb,
+                &worker_cancel,
+                |update| {
+                    let _ = tx.send(update);
+                    ctx.request_repaint();
+                },
+            );
+            FormAudit::new(audit_sink, "SchemaCast").info(format!(
+                "Schema & type casting finished — Clean: {}, Rejected: {}, Lossy: {}.",
+                out.summary.clean_rows,
+                out.summary.rejected_rows,
+                out.summary.lossy_conversions
+            ));
+        });
+    }
+
+    fn cancel_cast_apply(&self) {
+        if let Some(flag) = &self.cast_cancel_flag {
+            flag.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1387,6 +1491,123 @@ impl CleanQueryApp {
         }
 
         let scale = self.config.ui_button_scale;
+        let total_rows = self.dataset.as_ref().map(|d| d.rows.len()).unwrap_or(0);
+        let total_cols_ds = self.dataset.as_ref().map(|d| d.headers.len()).unwrap_or(0).max(1);
+        let total_cells = total_rows * total_cols_ds;
+        let active_rules_count = self.cast_rules.iter().filter(|r| r.enabled).count();
+        let is_memory_intensive = total_cells >= 25_000
+            || total_rows >= 3_000
+            || self.cast_rules.iter().any(|r| r.enabled && (r.collapse_whitespace || !r.value_map.trim().is_empty()));
+        let is_running = self.cast_progress.as_ref().map(|p| p.running).unwrap_or(false);
+
+        egui::Frame::none()
+            .fill(Color32::WHITE)
+            .stroke(Stroke::new(1.5, EMERALD_ACCENT))
+            .inner_margin(egui::Margin::same(12.0))
+            .rounding(Rounding::same(6.0))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Apply Schema & Type Casting Rules to Dataset").strong().color(SLATE_TEXT));
+                    ui.colored_label(
+                        if is_memory_intensive { AMBER_TEXT } else { EMERALD_DARK },
+                        if is_memory_intensive {
+                            "[Memory-Intensive Chunked Pass]"
+                        } else {
+                            "[Lightweight Pass]"
+                        },
+                    );
+                    ui.label(format!(
+                        "{total_rows} rows x {total_cols_ds} cols = {total_cells} cells ({active_rules_count} active rules)"
+                    ));
+                    ui.add_enabled_ui(!is_running, |ui| {
+                        if ui
+                            .add(primary_button(
+                                if is_running { "Applying Rules..." } else { "Apply Rules to Data" },
+                                scale,
+                            ))
+                            .clicked()
+                        {
+                            self.start_cast_apply(ui.ctx().clone());
+                        }
+                    });
+                    if is_running && ui.add(secondary_button("Cancel", scale)).clicked() {
+                        self.cancel_cast_apply();
+                    }
+                });
+
+                if self.cast_dirty_since_apply && !is_running && self.cast_progress.is_some() {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        AMBER_TEXT,
+                        "Rules changed since last run — click 'Apply Rules to Data' to refresh timings and counts.",
+                    );
+                }
+
+                if let Some(cp) = &self.cast_progress {
+                    ui.add_space(8.0);
+                    let bg = if cp.aborted {
+                        Color32::from_rgb(254, 242, 242)
+                    } else if cp.cancelled {
+                        AMBER_BG
+                    } else {
+                        EMERALD_SOFT
+                    };
+                    egui::Frame::none()
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, if cp.aborted { RED_TEXT } else { EMERALD_LIGHT_BORDER }))
+                        .inner_margin(egui::Margin::same(10.0))
+                        .rounding(Rounding::same(5.0))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&cp.stage).strong().color(SLATE_TEXT));
+                                ui.monospace(format!(
+                                    "{:.0}% ({}/{} rows)",
+                                    cp.percent * 100.0,
+                                    cp.rows_processed,
+                                    cp.total_rows
+                                ));
+                            });
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::ProgressBar::new(cp.percent.clamp(0.0, 1.0))
+                                    .fill(if cp.aborted { RED_TEXT } else { EMERALD_PRIMARY })
+                                    .desired_width(ui.available_width().max(260.0))
+                                    .desired_height(20.0)
+                                    .text(format!(
+                                        "{:.0}% — Batch {}/{} · Col: {}",
+                                        cp.percent * 100.0,
+                                        cp.current_batch,
+                                        cp.total_batches,
+                                        cp.active_column
+                                    )),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(&cp.detail);
+                            let eta_label = if cp.running {
+                                cp.eta_ms.map(format_duration_ms).unwrap_or_else(|| "Calculating...".to_string())
+                            } else {
+                                format_duration_ms(cp.elapsed_ms)
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.monospace(format!("Elapsed: {}", format_duration_ms(cp.elapsed_ms)));
+                                ui.monospace(format!(
+                                    "{}: {}",
+                                    if cp.running { "Approx Remaining" } else { "Total Time" },
+                                    eta_label
+                                ));
+                                ui.monospace(format!("Speed: {} rows/s", cp.rows_per_sec));
+                                ui.colored_label(EMERALD_DARK, format!("Clean: {}", cp.clean_rows));
+                                ui.colored_label(RED_TEXT, format!("Rejected: {}", cp.rejected_rows));
+                                ui.label(format!(
+                                    "Coerced Nulls: {} | Defaulted: {} | Lossy: {} | Deduped: {}",
+                                    cp.coerced_nulls, cp.defaulted_cells, cp.lossy_conversions, cp.deduped_rows
+                                ));
+                            });
+                        });
+                }
+            });
+        ui.add_space(10.0);
+
         let collapse_count = self.cast_rules.iter().filter(|r| r.collapse_whitespace).count();
         let total_cols = self.cast_rules.len();
         let mut all_collapsed = total_cols > 0 && collapse_count == total_cols;
@@ -1560,6 +1781,7 @@ impl CleanQueryApp {
         });
 
         if dirty {
+            self.cast_dirty_since_apply = true;
             self.sync_active_template();
         }
     }
@@ -1971,6 +2193,23 @@ impl CleanQueryApp {
 
 impl eframe::App for CleanQueryApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut finished_cast = false;
+        if let Some(rx) = &self.cast_rx {
+            while let Ok(msg) = rx.try_recv() {
+                if !msg.running {
+                    finished_cast = true;
+                }
+                self.cast_progress = Some(msg);
+            }
+            if !finished_cast {
+                ctx.request_repaint();
+            }
+        }
+        if finished_cast {
+            self.cast_rx = None;
+            self.cast_cancel_flag = None;
+        }
+
         self.draw_menu_bar(ctx);
         self.draw_status_bar(ctx);
 
@@ -2221,6 +2460,16 @@ fn load_all_templates(dir: &Path) -> Vec<(PathBuf, RuleTemplate)> {
         }
     }
     out
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{} ms", ms.max(1))
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{}m {}s", ms / 60_000, (ms % 60_000) / 1000)
+    }
 }
 
 fn slugify(name: &str) -> String {

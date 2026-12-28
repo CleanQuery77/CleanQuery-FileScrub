@@ -1,4 +1,5 @@
 import {
+  CastApplyProgress,
   CastExecutionSummary,
   ColumnProfile,
   CustomValidationRule,
@@ -1624,6 +1625,392 @@ export function executeTransform(
   return {
     cleanRows: finalCleanRows,
     rejectedRows,
+    summary: {
+      totalRows: limitRows,
+      cleanRows: finalCleanRows.length,
+      rejectedRows: rejectedRows.length,
+      dedupedRows,
+      coercedNulls,
+      defaultedCells,
+      lossyConversions,
+      lossyByColumn,
+      lossyApprovals,
+      sampleLossyDiffs,
+      unacknowledgedLossyColumns,
+      abortedAtRow,
+      abortReason,
+      columnErrors,
+    },
+  };
+}
+
+export async function executeTransformAsync(params: {
+  session: FileSession;
+  castRules: TypeCastRule[];
+  strictMode: boolean;
+  yieldMs: number;
+  maxRamMb: number;
+  dedupOptions?: { pkColumns: string[]; policy: DedupPolicy; tieBreakerCol?: string; maxRows?: number };
+  signal: { cancelled: boolean };
+  onProgress: (progress: CastApplyProgress) => void;
+}): Promise<{
+  cleanRows: string[][];
+  rejectedRows: Array<{ rowNum: number; reason: string; row: string[] }>;
+  summary: CastExecutionSummary;
+  elapsedMs: number;
+  cancelled: boolean;
+}> {
+  const { session, castRules, strictMode, yieldMs, maxRamMb, dedupOptions, signal, onProgress } = params;
+  const start = performance.now();
+
+  const limitRows = dedupOptions?.maxRows ? Math.min(session.rows.length, dedupOptions.maxRows) : session.rows.length;
+  const totalCols = session.headers.length;
+  const totalCells = limitRows * Math.max(1, totalCols);
+  const enabledRules = castRules.filter((r) => r.enabled);
+  const ruleByCol = new Map(enabledRules.map((r) => [r.column, r]));
+  const hasDedup = Boolean(dedupOptions && dedupOptions.policy !== 'none' && dedupOptions.pkColumns.length > 0);
+
+  const isMemoryExpensive =
+    totalCells >= 25_000 ||
+    limitRows >= 3_000 ||
+    session.fileSizeBytes >= 2 * 1024 * 1024 ||
+    enabledRules.some((r) => r.collapseWhitespace || Boolean(r.valueMap?.trim()));
+
+  // Adaptive batch sizing: enough chunks to show smooth live feedback on small files,
+  // bounded memory batches on large datasets obeying RAM config.
+  const targetChunks = isMemoryExpensive ? 24 : 8;
+  const ramBoundedMax = Math.max(250, Math.min(2000, Math.floor((maxRamMb * 1024) / Math.max(1, totalCols * 4))));
+  const batchSize =
+    limitRows === 0
+      ? 1
+      : Math.max(25, Math.min(ramBoundedMax, Math.ceil(limitRows / targetChunks)));
+  const totalBatches = Math.max(1, Math.ceil(limitRows / batchSize));
+  const effectiveYield = isMemoryExpensive ? Math.max(8, Math.min(yieldMs, 35)) : Math.max(6, Math.min(yieldMs, 14));
+
+  const unacknowledgedLossyColumns = castRules
+    .filter(
+      (r) =>
+        r.enabled &&
+        getLossyCastWarning(r.sourceType, r.targetType).lossy &&
+        (!r.allowLossy || !(r.lossyReason || '').trim())
+    )
+    .map((r) => `${r.column} (${r.sourceType} → ${r.targetType})`);
+
+  const lossyApprovals = castRules
+    .filter((r) => r.enabled && getLossyCastWarning(r.sourceType, r.targetType).lossy && r.allowLossy)
+    .map((r) => ({
+      column: r.column,
+      transition: `${r.sourceType} → ${r.targetType} (${r.targetType === 'Int64' ? r.roundingMode : 'cast'})`,
+      reason: r.lossyReason || 'Approved by operator',
+    }));
+
+  const emitProgress = (patch: Partial<CastApplyProgress> & Pick<CastApplyProgress, 'status' | 'stage' | 'detail' | 'percent'>) => {
+    const elapsedMs = Math.max(1, Math.round(performance.now() - start));
+    const rowsProcessed = patch.rowsProcessed ?? 0;
+    const rowsPerSec = elapsedMs > 0 ? Math.round((rowsProcessed / elapsedMs) * 1000) : 0;
+    let estimatedRemainingMs = patch.estimatedRemainingMs ?? null;
+    if (estimatedRemainingMs === null && patch.status === 'running' && rowsProcessed > 0 && rowsProcessed < limitRows) {
+      const rate = rowsProcessed / elapsedMs;
+      const remainingCastMs = (limitRows - rowsProcessed) / Math.max(0.001, rate);
+      const dedupOverheadMs = hasDedup ? Math.max(40, elapsedMs * 0.12) : 0;
+      estimatedRemainingMs = Math.max(0, Math.round(remainingCastMs + dedupOverheadMs));
+    }
+    onProgress({
+      currentBatch: 0,
+      totalBatches,
+      rowsProcessed: 0,
+      totalRows: limitRows,
+      cellsProcessed: rowsProcessed * Math.max(1, totalCols),
+      totalCells,
+      elapsedMs,
+      estimatedRemainingMs,
+      rowsPerSec,
+      cleanRowsCount: 0,
+      rejectedRowsCount: 0,
+      coercedNulls: 0,
+      defaultedCells: 0,
+      lossyConversions: 0,
+      dedupedRows: 0,
+      isMemoryExpensive,
+      ...patch,
+    });
+  };
+
+  emitProgress({
+    status: 'running',
+    stage: 'Stage 1/3 · Initializing Rule Index',
+    detail: `Compiling ${enabledRules.length} column rule(s) across ${limitRows.toLocaleString()} rows (${totalCells.toLocaleString()} cells) · Batch size ${batchSize.toLocaleString()} rows.`,
+    percent: 2,
+    rowsProcessed: 0,
+    estimatedRemainingMs: null,
+  });
+  await yieldTick(effectiveYield);
+
+  const cleanRows: string[][] = [];
+  const rejectedRows: Array<{ rowNum: number; reason: string; row: string[] }> = [];
+  const columnErrors: Record<string, number> = {};
+  const lossyByColumn: Record<string, number> = {};
+  const sampleLossyDiffs: Array<{ rowNum: number; column: string; before: string; after: string }> = [];
+  let coercedNulls = 0;
+  let defaultedCells = 0;
+  let lossyConversions = 0;
+  let dedupedRows = 0;
+  let abortedAtRow: number | undefined;
+  let abortReason: string | undefined;
+
+  const castEndPercent = hasDedup ? 88 : 98;
+  const activeColSummary =
+    enabledRules
+      .filter((r) => r.collapseWhitespace || r.targetType !== r.sourceType || Boolean(r.valueMap?.trim()))
+      .map((r) => r.column)
+      .slice(0, 3)
+      .join(', ') || session.headers[0] || 'all columns';
+
+  for (let batchIdx = 0; batchIdx < totalBatches; batchIdx++) {
+    if (signal.cancelled) {
+      const processed = Math.min(limitRows, batchIdx * batchSize);
+      emitProgress({
+        status: 'cancelled',
+        stage: 'Cancelled by Operator',
+        detail: `Stopped at Batch ${batchIdx + 1}/${totalBatches} (row ${processed.toLocaleString()} of ${limitRows.toLocaleString()}).`,
+        percent: limitRows > 0 ? Math.round((processed / limitRows) * castEndPercent) : 0,
+        currentBatch: batchIdx + 1,
+        rowsProcessed: processed,
+        activeColumn: activeColSummary,
+        cleanRowsCount: cleanRows.length,
+        rejectedRowsCount: rejectedRows.length,
+        coercedNulls,
+        defaultedCells,
+        lossyConversions,
+        estimatedRemainingMs: 0,
+      });
+      return {
+        cleanRows,
+        rejectedRows,
+        elapsedMs: Math.round(performance.now() - start),
+        cancelled: true,
+        summary: {
+          totalRows: processed,
+          cleanRows: cleanRows.length,
+          rejectedRows: rejectedRows.length,
+          dedupedRows: 0,
+          coercedNulls,
+          defaultedCells,
+          lossyConversions,
+          lossyByColumn,
+          lossyApprovals,
+          sampleLossyDiffs,
+          unacknowledgedLossyColumns,
+          columnErrors,
+        },
+      };
+    }
+
+    const batchStart = batchIdx * batchSize;
+    const batchEnd = Math.min(limitRows, batchStart + batchSize);
+    let lastActiveCol = activeColSummary;
+
+    for (let rIdx = batchStart; rIdx < batchEnd; rIdx++) {
+      const row = session.rows[rIdx];
+      const outRow: string[] = [];
+      let rejectReason: string | null = null;
+
+      for (let cIdx = 0; cIdx < totalCols; cIdx++) {
+        const header = session.headers[cIdx];
+        const raw = row[cIdx] ?? '';
+        const rule = ruleByCol.get(header);
+        if (!rule) {
+          outRow.push(raw);
+          continue;
+        }
+        lastActiveCol = header;
+        const res = applyCastToCell(raw, rule);
+        if (res.ok) {
+          if (res.lossy) {
+            lossyConversions++;
+            lossyByColumn[header] = (lossyByColumn[header] ?? 0) + 1;
+            if (sampleLossyDiffs.length < 12) {
+              sampleLossyDiffs.push({ rowNum: rIdx + 2, column: header, before: raw, after: res.value });
+            }
+          }
+          outRow.push(res.value);
+        } else {
+          columnErrors[header] = (columnErrors[header] ?? 0) + 1;
+          if (rule.onFailure === 'abort_run' || strictMode) {
+            abortedAtRow = rIdx + 2;
+            abortReason = `Column "${header}" at row ${rIdx + 2}: ${res.reason}`;
+            break;
+          } else if (rule.onFailure === 'reject_row') {
+            rejectReason = `${header}: ${res.reason}`;
+            outRow.push(raw);
+          } else if (rule.onFailure === 'default_value') {
+            defaultedCells++;
+            outRow.push(rule.defaultValue);
+          } else if (rule.onFailure === 'keep_raw') {
+            outRow.push(raw);
+          } else {
+            coercedNulls++;
+            outRow.push('');
+          }
+        }
+      }
+
+      if (abortedAtRow !== undefined) break;
+      if (rejectReason) {
+        rejectedRows.push({ rowNum: rIdx + 2, reason: rejectReason, row });
+      } else {
+        cleanRows.push(outRow);
+      }
+    }
+
+    const processedNow = abortedAtRow !== undefined ? Math.max(0, abortedAtRow - 2) : batchEnd;
+    const pct =
+      limitRows > 0
+        ? Math.min(castEndPercent, Math.max(4, Math.round(4 + (processedNow / limitRows) * (castEndPercent - 4))))
+        : castEndPercent;
+
+    if (abortedAtRow !== undefined) {
+      emitProgress({
+        status: 'aborted',
+        stage: `Aborted at Row ${abortedAtRow}`,
+        detail: abortReason || 'Casting aborted due to strict/abort policy.',
+        percent: pct,
+        currentBatch: batchIdx + 1,
+        rowsProcessed: processedNow,
+        activeColumn: lastActiveCol,
+        cleanRowsCount: cleanRows.length,
+        rejectedRowsCount: rejectedRows.length,
+        coercedNulls,
+        defaultedCells,
+        lossyConversions,
+        estimatedRemainingMs: 0,
+        abortReason,
+      });
+      break;
+    }
+
+    emitProgress({
+      status: 'running',
+      stage: `Stage ${hasDedup ? '2/3' : '2/2'} · Casting & Normalizing Columns`,
+      detail: `Batch ${batchIdx + 1}/${totalBatches} · Rows ${(batchStart + 1).toLocaleString()}–${batchEnd.toLocaleString()} of ${limitRows.toLocaleString()} (Column focus: ${lastActiveCol})`,
+      percent: pct,
+      currentBatch: batchIdx + 1,
+      rowsProcessed: processedNow,
+      activeColumn: lastActiveCol,
+      cleanRowsCount: cleanRows.length,
+      rejectedRowsCount: rejectedRows.length,
+      coercedNulls,
+      defaultedCells,
+      lossyConversions,
+    });
+
+    await yieldTick(effectiveYield);
+  }
+
+  let finalCleanRows = cleanRows;
+  if (
+    abortedAtRow === undefined &&
+    hasDedup &&
+    dedupOptions
+  ) {
+    emitProgress({
+      status: 'running',
+      stage: 'Stage 3/3 · Primary Key Deduplication',
+      detail: `Evaluating ${dedupOptions.policy} across ${cleanRows.length.toLocaleString()} clean rows on [${dedupOptions.pkColumns.join(', ')}]...`,
+      percent: 93,
+      currentBatch: totalBatches,
+      rowsProcessed: limitRows,
+      activeColumn: dedupOptions.pkColumns.join(', '),
+      cleanRowsCount: cleanRows.length,
+      rejectedRowsCount: rejectedRows.length,
+      coercedNulls,
+      defaultedCells,
+      lossyConversions,
+      estimatedRemainingMs: 40,
+    });
+    await yieldTick(Math.max(4, effectiveYield));
+
+    const pkIndices = dedupOptions.pkColumns
+      .map((c) => session.headers.indexOf(c))
+      .filter((i) => i >= 0);
+    if (pkIndices.length > 0) {
+      const counts = new Map<string, number>();
+      const makeKey = (r: string[]) => pkIndices.map((i) => (r[i] ?? '').trim()).join(' | ');
+      for (const r of cleanRows) {
+        const k = makeKey(r);
+        counts.set(k, (counts.get(k) ?? 0) + 1);
+      }
+
+      if (dedupOptions.policy === 'quarantine_all_dups') {
+        const nextClean: string[][] = [];
+        cleanRows.forEach((r, idx) => {
+          const k = makeKey(r);
+          if ((counts.get(k) ?? 0) > 1) {
+            dedupedRows++;
+            rejectedRows.push({ rowNum: idx + 2, reason: `Duplicate PK (${k})`, row: r });
+          } else {
+            nextClean.push(r);
+          }
+        });
+        finalCleanRows = nextClean;
+      } else if (dedupOptions.policy === 'keep_first') {
+        const seen = new Set<string>();
+        const nextClean: string[][] = [];
+        cleanRows.forEach((r, idx) => {
+          const k = makeKey(r);
+          if (seen.has(k)) {
+            dedupedRows++;
+            rejectedRows.push({ rowNum: idx + 2, reason: `Duplicate PK kept first (${k})`, row: r });
+          } else {
+            seen.add(k);
+            nextClean.push(r);
+          }
+        });
+        finalCleanRows = nextClean;
+      } else if (dedupOptions.policy === 'keep_last') {
+        const lastIdx = new Map<string, number>();
+        cleanRows.forEach((r, idx) => lastIdx.set(makeKey(r), idx));
+        const nextClean: string[][] = [];
+        cleanRows.forEach((r, idx) => {
+          const k = makeKey(r);
+          if (lastIdx.get(k) !== idx) {
+            dedupedRows++;
+            rejectedRows.push({ rowNum: idx + 2, reason: `Duplicate PK kept last (${k})`, row: r });
+          } else {
+            nextClean.push(r);
+          }
+        });
+        finalCleanRows = nextClean;
+      }
+    }
+  }
+
+  const totalElapsedMs = Math.max(1, Math.round(performance.now() - start));
+  if (abortedAtRow === undefined) {
+    emitProgress({
+      status: 'completed',
+      stage: 'Completed · Schema & Casting Applied',
+      detail: `Processed ${limitRows.toLocaleString()} rows (${totalCells.toLocaleString()} cells) across ${totalBatches} batch(es). Clean: ${finalCleanRows.length.toLocaleString()} · Rejected: ${rejectedRows.length.toLocaleString()}.`,
+      percent: 100,
+      currentBatch: totalBatches,
+      rowsProcessed: limitRows,
+      activeColumn: 'All columns complete',
+      elapsedMs: totalElapsedMs,
+      estimatedRemainingMs: 0,
+      cleanRowsCount: finalCleanRows.length,
+      rejectedRowsCount: rejectedRows.length,
+      coercedNulls,
+      defaultedCells,
+      lossyConversions,
+      dedupedRows,
+    });
+  }
+
+  return {
+    cleanRows: finalCleanRows,
+    rejectedRows,
+    elapsedMs: totalElapsedMs,
+    cancelled: false,
     summary: {
       totalRows: limitRows,
       cleanRows: finalCleanRows.length,

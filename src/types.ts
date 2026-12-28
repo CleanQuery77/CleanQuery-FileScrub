@@ -249,6 +249,31 @@ export interface CastExecutionSummary {
   columnErrors: Record<string, number>;
 }
 
+export interface CastApplyProgress {
+  status: 'idle' | 'running' | 'completed' | 'aborted' | 'cancelled' | 'error';
+  stage: string;
+  detail: string;
+  percent: number;
+  rowsProcessed: number;
+  totalRows: number;
+  currentBatch: number;
+  totalBatches: number;
+  activeColumn?: string;
+  cellsProcessed: number;
+  totalCells: number;
+  elapsedMs: number;
+  estimatedRemainingMs: number | null;
+  rowsPerSec: number;
+  cleanRowsCount: number;
+  rejectedRowsCount: number;
+  coercedNulls: number;
+  defaultedCells: number;
+  lossyConversions: number;
+  dedupedRows: number;
+  isMemoryExpensive: boolean;
+  abortReason?: string;
+}
+
 export interface RuleTemplate {
   id: string;
   name: string;

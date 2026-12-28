@@ -158,6 +158,22 @@ cargo run --release --no-default-features
 | \`cleanquery-engine\` | Single-read pipeline coordinator, atomic \`.tmp\` + \`fsync\` + rename exports, quarantine CSV, manifest sidecar, audit bundle |
 | \`cleanquery-cli\` | Runnable \`cleanquery-filescrub\` CLI + embedded local CleanQuery-FileScrub HTTP workbench (\`serve\`) |
 
+## Packaging & Distribution (Windows & macOS Installers)
+
+The exported workspace includes \`Packager.toml\`, \`[package.metadata.packager]\` in \`crates/cleanquery-desktop/Cargo.toml\`, \`crates/cleanquery-desktop/assets/icon.png\`, and \`.github/workflows/release.yml\` so you can build end-user installers directly:
+
+\`\`\`bash
+cargo install cargo-packager --locked
+
+# On Windows (produces .exe setup wizard + .msi installer in dist/)
+cargo packager --config Packager.toml --release --formats nsis --formats wix
+
+# On macOS (produces .app bundle + .dmg disk image in dist/)
+cargo packager --config Packager.toml --release --formats app --formats dmg
+\`\`\`
+
+Or push this folder to GitHub and create a \`v*\` tag (or trigger **Release Installers** manually in Actions) to automatically build Windows and macOS installers on GitHub Releases.
+
 ## Core Non-Negotiables Preserved
 
 1. **Strong Error Handling**: Typed \`thiserror\` errors with stable codes (\`E-CFG-*\`, \`E-ING-*\`, \`E-TPL-*\`, \`E-RUL-*\`, \`E-CST-*\`, \`E-AUD-*\`), quarantine dead-letter CSV, and panic crash hook flushing audit logs.

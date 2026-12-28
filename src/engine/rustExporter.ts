@@ -154,6 +154,196 @@ function toRustTemplateJson(tpl: RuleTemplate): string {
   return JSON.stringify(normalized, null, 2);
 }
 
+async function convertImageBufferToSquarePng(buf: ArrayBuffer, size = 512): Promise<ArrayBuffer> {
+  if (typeof document === 'undefined') {
+    throw new Error('Canvas image conversion requires a browser DOM.');
+  }
+  const blob = new Blob([buf], { type: 'image/jpeg' });
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Failed to acquire 2D canvas context for icon.png conversion.');
+  }
+
+  if (typeof createImageBitmap === 'function') {
+    const bitmap = await createImageBitmap(blob);
+    ctx.drawImage(bitmap, 0, 0, size, size);
+    bitmap.close?.();
+  } else {
+    const url = URL.createObjectURL(blob);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => {
+          ctx.drawImage(img, 0, 0, size, size);
+          resolve();
+        };
+        img.onerror = () => reject(new Error('Failed loading logo_square.jpg for PNG conversion.'));
+        img.src = url;
+      });
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  const pngBlob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((b) => {
+      if (b) resolve(b);
+      else reject(new Error('Failed encoding icon.png from canvas.'));
+    }, 'image/png');
+  });
+  return pngBlob.arrayBuffer();
+}
+
+function getRootPackagerToml(): string {
+  return `name = "cleanquery-filescrub-desktop"
+version = "0.1.0"
+product-name = "CleanQuery-FileScrub"
+identifier = "com.cleanquery.filescrub"
+description = "High-speed local data quality, schema casting, and audit workbench"
+authors = ["CleanQuery-FileScrub Team"]
+
+out-dir = "dist"
+binaries-dir = "target/release"
+before-packaging-command = "cargo build --release --workspace"
+
+icons = ["crates/cleanquery-desktop/assets/icon.png"]
+resources = [
+  "cleanquery-filescrub.toml",
+  "sample_data",
+  "templates",
+]
+
+[[binaries]]
+path = "cleanquery-filescrub-desktop"
+main = true
+
+[[binaries]]
+path = "cleanquery-filescrub"
+main = false
+
+[nsis]
+installer-mode = "currentUser"
+
+[wix]
+languages = ["en-US"]
+
+[macos]
+minimum-system-version = "11.0"
+`;
+}
+
+function getGithubReleaseWorkflowYml(): string {
+  return `name: Release Installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package-windows:
+    name: Windows (.exe & .msi)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-packager
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager
+
+      - name: Build Windows installers (NSIS .exe + WiX .msi)
+        shell: pwsh
+        run: cargo packager --config Packager.toml --release --formats nsis --formats wix
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-windows
+          path: |
+            dist/**/*.exe
+            dist/**/*.msi
+
+  package-macos:
+    name: macOS (\${{ matrix.label }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Apple Silicon
+            target: aarch64-apple-darwin
+            native: true
+          - label: Intel
+            target: x86_64-apple-darwin
+            native: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: \${{ matrix.target }}
+
+      - name: Install cargo-packager
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager
+
+      - name: Build macOS .app & .dmg (Native Apple Silicon)
+        if: matrix.native
+        run: cargo packager --config Packager.toml --release --formats app --formats dmg
+
+      - name: Build macOS .app & .dmg (Intel x86_64)
+        if: \${{ !matrix.native }}
+        run: |
+          sed -e 's|binaries-dir = "target/release"|binaries-dir = "target/x86_64-apple-darwin/release"|' \\
+              -e 's|before-packaging-command = "cargo build --release --workspace"|before-packaging-command = "cargo build --release --workspace --target x86_64-apple-darwin"|' \\
+              Packager.toml > Packager.intel.toml
+          cargo packager --config Packager.intel.toml --release --target x86_64-apple-darwin --formats app --formats dmg
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-macos-\${{ matrix.target }}
+          path: dist/**/*.dmg
+
+  publish-release:
+    name: Create GitHub Release
+    needs: [package-windows, package-macos]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download packaged installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/**/*.exe
+            release-assets/**/*.msi
+            release-assets/**/*.dmg
+        env:
+          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+`;
+}
+
 export async function exportRustProjectZip(params: {
   config: EngineConfig;
   templates: RuleTemplate[];
@@ -165,9 +355,11 @@ export async function exportRustProjectZip(params: {
   }
 
   root.file('Cargo.toml', getRootCargoToml());
+  root.file('Packager.toml', getRootPackagerToml());
   root.file('README.md', getReadmeMd());
   root.file('cleanquery-filescrub.toml', configToToml(params.config));
-  root.file('.gitignore', '/target\n/logs\n/spill\n/quarantine\n/output\n');
+  root.file('.gitignore', '/target\n/dist\n/logs\n/spill\n/quarantine\n/output\n');
+  root.file('.github/workflows/release.yml', getGithubReleaseWorkflowYml());
 
   // Include ready-to-run starter sample + 2,000-row GOOD & BAD 5-level nested sample suite
   const sampleCsv = generateTestCsvString(250);
@@ -216,6 +408,12 @@ export async function exportRustProjectZip(params: {
     const buf = await resp.arrayBuffer();
     root.file(asset.dest, buf);
     bundledAssetCount++;
+
+    if (asset.dest.endsWith('logo_square.jpg')) {
+      const iconPngBuf = await convertImageBufferToSquarePng(buf, 512);
+      root.file('crates/cleanquery-desktop/assets/icon.png', iconPngBuf);
+      bundledAssetCount++;
+    }
   }
 
   root.file(
@@ -232,6 +430,7 @@ export async function exportRustProjectZip(params: {
       '  banner.jpg          -> About CleanQuery-FileScrub & About Us hero banner',
       '  logo_horizontal.png -> Top menu bar brand logo',
       '  logo_square.jpg     -> Window/taskbar icon and About logo mark',
+      '  icon.png            -> 512x512 PNG installer/bundle icon for cargo-packager',
     ].join('\n')
   );
 
@@ -248,6 +447,6 @@ export async function exportRustProjectZip(params: {
 
   return {
     fileName,
-    fileCount: Object.keys(allCrateFiles).length + 6 + sampleFileCount + bundledAssetCount + tplList.length,
+    fileCount: Object.keys(allCrateFiles).length + 8 + sampleFileCount + bundledAssetCount + tplList.length,
   };
 }

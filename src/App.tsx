@@ -6,6 +6,7 @@ import {
 import {
   AuditEvent,
   BatchRunEntry,
+  CastApplyProgress,
   CheckpointState,
   CustomValidationRule,
   DedupPolicy,
@@ -24,6 +25,7 @@ import { audit } from './engine/audit';
 import { computeChunkSizeBytes, formatBytes, loadConfig, saveConfig } from './engine/config';
 import {
   buildDefaultCastRules,
+  executeTransformAsync,
   generateTestCsvString,
   ingestBlobStreaming,
   runCustomRules,
@@ -106,6 +108,9 @@ export default function App() {
     skippedFiles: string[];
   } | null>(null);
 
+  const [castProgress, setCastProgress] = useState<CastApplyProgress | null>(null);
+  const [castDirtySinceApply, setCastDirtySinceApply] = useState(false);
+
   const [progress, setProgress] = useState<IngestProgress>({
     status: 'idle',
     fileName: '',
@@ -120,6 +125,7 @@ export default function App() {
   });
 
   const cancelSignalRef = useRef<{ cancelled: boolean }>({ cancelled: false });
+  const castCancelRef = useRef<{ cancelled: boolean }>({ cancelled: false });
   const zCounterRef = useRef(20);
 
   const [windows, setWindows] = useState<Record<FormId, MdiWindowState>>(() => {
@@ -187,6 +193,9 @@ export default function App() {
     const ingestAudit = audit.forForm('IngestEngine');
     const cid = audit.newCorrelationId('ing');
     cancelSignalRef.current = { cancelled: false };
+    castCancelRef.current.cancelled = true;
+    setCastProgress(null);
+    setCastDirtySinceApply(false);
 
     const skipped = params.skippedFiles ?? [];
     if (skipped.length > 0) {
@@ -685,6 +694,7 @@ export default function App() {
       syncActiveTemplate({ castRules: next });
       return next;
     });
+    setCastDirtySinceApply(true);
     audit.forForm('SchemaCast').action(
       `Updated cast rule for "${column}": ${Object.entries(patch)
         .map(([k, v]) => `${k}=${String(v)}`)
@@ -698,11 +708,58 @@ export default function App() {
       syncActiveTemplate({ castRules: next });
       return next;
     });
+    setCastDirtySinceApply(true);
     audit.forForm('SchemaCast').action(
       `Updated ALL columns cast rule: ${Object.entries(patch)
         .map(([k, v]) => `${k}=${String(v)}`)
         .join(', ')}${appliedTemplateId ? ' (synced to active template).' : '.'}`
     );
+  };
+
+  const handleApplyCastRules = async () => {
+    if (!session || !session.isTextParsed) return;
+    castCancelRef.current = { cancelled: false };
+    setCastDirtySinceApply(false);
+    const castAudit = audit.forForm('SchemaCast');
+    castAudit.info(
+      `Applying ${castRules.filter((r) => r.enabled).length} schema/cast rule(s) across ${session.rows.length.toLocaleString()} rows.`
+    );
+    try {
+      const result = await executeTransformAsync({
+        session,
+        castRules,
+        strictMode: config.strictMode,
+        yieldMs: config.yieldMs,
+        maxRamMb: config.maxRamMb,
+        dedupOptions: { pkColumns, policy: dedupPolicy },
+        signal: castCancelRef.current,
+        onProgress: (p) => setCastProgress(p),
+      });
+      if (result.cancelled) {
+        castAudit.warn(`Schema/cast apply cancelled after ${result.elapsedMs} ms.`, 'E-CST-099');
+      } else if (result.summary.abortedAtRow !== undefined) {
+        castAudit.error(
+          `Schema/cast aborted at row ${result.summary.abortedAtRow}: ${result.summary.abortReason}`,
+          'E-CST-002'
+        );
+      } else {
+        castAudit.info(
+          `Schema/cast run finished in ${result.elapsedMs} ms — Clean: ${result.summary.cleanRows.toLocaleString()}, Rejected: ${result.summary.rejectedRows.toLocaleString()}, Coerced nulls: ${result.summary.coercedNulls.toLocaleString()}, Lossy: ${result.summary.lossyConversions.toLocaleString()}.`
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCastProgress((prev) =>
+        prev
+          ? { ...prev, status: 'error', stage: 'Execution Failed', detail: msg, estimatedRemainingMs: 0 }
+          : null
+      );
+      castAudit.error(`Schema/cast run failed: ${msg}`, 'E-CST-001');
+    }
+  };
+
+  const handleCancelCastApply = () => {
+    castCancelRef.current.cancelled = true;
   };
 
   const handleSaveTemplate = (name: string, description: string) => {
@@ -907,8 +964,12 @@ export default function App() {
             castRules={castRules}
             strictMode={config.strictMode}
             appliedTemplateName={appliedTemplateName}
+            castProgress={castProgress}
+            rulesDirtyAfterApply={castDirtySinceApply}
             onUpdateCastRule={handleUpdateCastRule}
             onUpdateAllCastRules={handleUpdateAllCastRules}
+            onApplyCastRules={handleApplyCastRules}
+            onCancelCastApply={handleCancelCastApply}
           />
         );
       case 'export':

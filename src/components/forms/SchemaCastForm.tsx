@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { DataType, FileSession, OnCastFailure, RoundingMode, TypeCastRule } from '../../types';
+import { CastApplyProgress, DataType, FileSession, OnCastFailure, RoundingMode, TypeCastRule } from '../../types';
 import { applyCastToCell, getLossyCastWarning } from '../../engine/fileEngine';
 
 interface SchemaCastFormProps {
@@ -7,8 +7,22 @@ interface SchemaCastFormProps {
   castRules: TypeCastRule[];
   strictMode: boolean;
   appliedTemplateName?: string;
+  castProgress: CastApplyProgress | null;
+  rulesDirtyAfterApply: boolean;
   onUpdateCastRule: (column: string, patch: Partial<TypeCastRule>) => void;
   onUpdateAllCastRules: (patch: Partial<TypeCastRule>) => void;
+  onApplyCastRules: () => void;
+  onCancelCastApply: () => void;
+}
+
+function formatDurationMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return 'Calculating...';
+  if (ms < 1000) return `${Math.max(1, Math.round(ms))} ms`;
+  const secs = ms / 1000;
+  if (secs < 60) return `${secs.toFixed(1)}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = Math.round(secs % 60);
+  return `${mins}m ${rem}s`;
 }
 
 const DATA_TYPES: DataType[] = ['String', 'Int64', 'Float64', 'Decimal', 'Boolean', 'Date', 'Timestamp'];
@@ -33,8 +47,12 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
   castRules,
   strictMode,
   appliedTemplateName,
+  castProgress,
+  rulesDirtyAfterApply,
   onUpdateCastRule,
   onUpdateAllCastRules,
+  onApplyCastRules,
+  onCancelCastApply,
 }) => {
   const [selectedCol, setSelectedCol] = useState<string>('');
 
@@ -73,6 +91,15 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
     });
   };
 
+  const totalCells = session.rows.length * Math.max(1, session.headers.length);
+  const activeRulesCount = castRules.filter((r) => r.enabled).length;
+  const isMemoryIntensive =
+    totalCells >= 25_000 ||
+    session.rows.length >= 3_000 ||
+    session.fileSizeBytes >= 2 * 1024 * 1024 ||
+    castRules.some((r) => r.enabled && (r.collapseWhitespace || Boolean(r.valueMap?.trim())));
+  const isRunning = castProgress?.status === 'running';
+
   return (
     <div className="space-y-4 text-[13px]">
       {appliedTemplateName ? (
@@ -90,6 +117,131 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
           Strict mode is ON in Engine Config: export will abort on the first casting error regardless of per-column policy.
         </div>
       )}
+
+      {/* Full-Dataset Apply Rules & Live Progress Panel */}
+      <div className="p-3.5 bg-white border-2 border-[#10B981]/60 rounded-lg shadow-xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-slate-900">Apply Schema &amp; Type Casting Rules to Dataset</span>
+              <span
+                className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${
+                  isMemoryIntensive
+                    ? 'bg-amber-50 text-amber-900 border-amber-300'
+                    : 'bg-emerald-50 text-[#065f46] border-[#10B981]/50'
+                }`}
+              >
+                {isMemoryIntensive ? 'Memory-Intensive Pass (Chunked)' : 'Lightweight Pass'}
+              </span>
+            </div>
+            <div className="text-[12px] text-slate-600 font-mono tabular-nums">
+              {session.rows.length.toLocaleString()} rows × {session.headers.length} cols = {totalCells.toLocaleString()} cells · {activeRulesCount} active column rule(s)
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={isRunning}
+              onClick={onApplyCastRules}
+              className={`font-semibold rounded-md border transition-colors whitespace-nowrap ${
+                isRunning
+                  ? 'bg-slate-200 text-slate-500 border-slate-300 cursor-not-allowed'
+                  : 'bg-[#047857] hover:bg-[#10B981] text-white border-[#065f46]'
+              }`}
+            >
+              {isRunning ? 'Applying Rules...' : 'Apply Rules to Data'}
+            </button>
+            {isRunning && (
+              <button
+                type="button"
+                onClick={onCancelCastApply}
+                className="bg-red-50 hover:bg-red-100 text-red-800 font-semibold border border-red-300 rounded-md transition-colors whitespace-nowrap"
+              >
+                Cancel
+              </button>
+            )}
+          </div>
+        </div>
+
+        {rulesDirtyAfterApply && castProgress && castProgress.status !== 'running' && (
+          <div className="px-2.5 py-1.5 bg-amber-50 border border-amber-200 rounded text-[12px] text-amber-900">
+            Schema or cast rules changed since the last run — click <strong>Apply Rules to Data</strong> to refresh timings and cell counts.
+          </div>
+        )}
+
+        {castProgress && (
+          <div
+            className={`p-3 rounded-md border space-y-2 ${
+              castProgress.status === 'aborted' || castProgress.status === 'error'
+                ? 'bg-red-50/70 border-red-300'
+                : castProgress.status === 'cancelled'
+                ? 'bg-amber-50/70 border-amber-300'
+                : 'bg-emerald-50/40 border-[#10B981]/50'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+              <div className="font-semibold text-slate-900">{castProgress.stage}</div>
+              <div className="font-mono font-bold tabular-nums text-[#065f46]">
+                {castProgress.percent}% ({castProgress.rowsProcessed.toLocaleString()} / {castProgress.totalRows.toLocaleString()} rows)
+              </div>
+            </div>
+
+            <div className="w-full h-3 bg-slate-200 rounded-full overflow-hidden border border-slate-300">
+              <div
+                className={`h-full transition-all duration-150 ${
+                  castProgress.status === 'aborted' || castProgress.status === 'error'
+                    ? 'bg-red-600'
+                    : castProgress.status === 'cancelled'
+                    ? 'bg-amber-500'
+                    : 'bg-[#047857]'
+                }`}
+                style={{ width: `${Math.min(100, Math.max(0, castProgress.percent))}%` }}
+              />
+            </div>
+
+            <div className="text-[12px] text-slate-800">{castProgress.detail}</div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-[11.5px] font-mono tabular-nums">
+              <div className="px-2 py-1 bg-white/80 border border-slate-200 rounded">
+                <span className="text-slate-500 block font-sans text-[10.5px]">Elapsed Time</span>
+                <span className="font-semibold text-slate-900">{formatDurationMs(castProgress.elapsedMs)}</span>
+              </div>
+              <div className="px-2 py-1 bg-white/80 border border-slate-200 rounded">
+                <span className="text-slate-500 block font-sans text-[10.5px]">
+                  {castProgress.status === 'running' ? 'Approx. Remaining' : 'Total Duration'}
+                </span>
+                <span className="font-semibold text-slate-900">
+                  {castProgress.status === 'running'
+                    ? formatDurationMs(castProgress.estimatedRemainingMs)
+                    : formatDurationMs(castProgress.elapsedMs)}
+                </span>
+              </div>
+              <div className="px-2 py-1 bg-white/80 border border-slate-200 rounded">
+                <span className="text-slate-500 block font-sans text-[10.5px]">Throughput</span>
+                <span className="font-semibold text-slate-900">{castProgress.rowsPerSec.toLocaleString()} rows/s</span>
+              </div>
+              <div className="px-2 py-1 bg-white/80 border border-slate-200 rounded">
+                <span className="text-slate-500 block font-sans text-[10.5px]">Batch &amp; Active Column</span>
+                <span className="font-semibold text-slate-900 truncate block">
+                  {castProgress.currentBatch}/{castProgress.totalBatches} · {castProgress.activeColumn || '—'}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] font-mono tabular-nums text-slate-700 pt-0.5">
+              <span>Clean: <strong className="text-emerald-800">{castProgress.cleanRowsCount.toLocaleString()}</strong></span>
+              <span>Rejected: <strong className="text-red-700">{castProgress.rejectedRowsCount.toLocaleString()}</strong></span>
+              <span>Coerced Nulls: <strong>{castProgress.coercedNulls.toLocaleString()}</strong></span>
+              <span>Defaulted: <strong>{castProgress.defaultedCells.toLocaleString()}</strong></span>
+              <span>Lossy: <strong className="text-amber-700">{castProgress.lossyConversions.toLocaleString()}</strong></span>
+              {castProgress.dedupedRows > 0 && (
+                <span>Deduped: <strong>{castProgress.dedupedRows.toLocaleString()}</strong></span>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* Bulk Whitespace Normalization Toolbar (All Columns) */}
       {(() => {
