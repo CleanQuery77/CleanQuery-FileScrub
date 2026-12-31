@@ -87,15 +87,15 @@ pub fn run_pk_check(dataset: &LoadedDataset, pk_columns: &[String]) -> PkCheckRe
     let mut null_key_rows = 0usize;
 
     for (r_idx, row) in dataset.rows.iter().enumerate() {
-        let parts: Vec<&str> = idxs
+        let parts: Vec<String> = idxs
             .iter()
-            .map(|i| row.get(*i).map(|s| s.trim()).unwrap_or(""))
+            .map(|i| row.get(*i).map(|s| normalize_cell_text(s)).unwrap_or_default())
             .collect();
-        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+        if parts.is_empty() || parts.iter().any(|p| is_null_like(p)) {
             null_key_rows += 1;
             continue;
         }
-        map.entry(parts.join("|")).or_default().push(r_idx + 2);
+        map.entry(parts.join(" | ")).or_default().push(r_idx + 2);
     }
 
     let unique_keys = map.len();
@@ -153,15 +153,149 @@ pub fn run_custom_rules(dataset: &LoadedDataset, rules: &[CustomValidationRule])
         .collect()
 }
 
+pub fn is_null_like(raw: &str) -> bool {
+    let trimmed = raw
+        .replace(['\\u{00A0}', '\\u{200B}', '\\u{FEFF}'], " ")
+        .trim()
+        .to_lowercase();
+    matches!(
+        trimmed.as_str(),
+        "" | "null" | "n/a" | "#n/a" | "na" | "none" | "nan" | "nil" | "undefined"
+    )
+}
+
+fn normalize_cell_text(raw: &str) -> String {
+    raw.replace(['\\u{00A0}', '\\u{200B}', '\\u{FEFF}'], " ")
+        .trim()
+        .to_string()
+}
+
+fn parse_numeric_cell(raw: &str) -> Option<f64> {
+    let t = normalize_cell_text(raw);
+    if t.is_empty() {
+        return None;
+    }
+    let neg_paren = t.starts_with('(') && t.ends_with(')');
+    let cleaned: String = t
+        .chars()
+        .filter(|c| !matches!(c, '$' | '€' | '£' | '¥' | ',' | '(' | ')' | ' '))
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    cleaned
+        .parse::<f64>()
+        .ok()
+        .map(|n| if neg_paren { -n.abs() } else { n })
+}
+
+pub fn summarize_rejections_by_reason(rejected_rows: &[RejectedRow]) -> Vec<(String, usize, Vec<usize>)> {
+    let mut map: BTreeMap<String, (usize, Vec<usize>)> = BTreeMap::new();
+    for r in rejected_rows {
+        let trimmed = r.reason.trim();
+        let group = if let Some(rest) = trimmed.strip_prefix("Duplicate primary key (") {
+            let pol = rest.trim_end_matches(')');
+            format!("Duplicate primary key ({pol})")
+        } else if let Some(idx) = trimmed.find(" (") {
+            trimmed[..idx].trim().to_string()
+        } else if let Some(idx) = trimmed.find(": '") {
+            trimmed[..idx].trim().to_string()
+        } else {
+            trimmed.to_string()
+        };
+        let entry = map.entry(group).or_insert((0, Vec::new()));
+        entry.0 += 1;
+        if entry.1.len() < 5 {
+            entry.1.push(r.row_num);
+        }
+    }
+    let mut out: Vec<(String, usize, Vec<usize>)> = map
+        .into_iter()
+        .map(|(k, (c, rows))| (k, c, rows))
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out
+}
+
+pub fn format_rejection_breakdown(rejected_rows: &[RejectedRow]) -> String {
+    let groups = summarize_rejections_by_reason(rejected_rows);
+    if groups.is_empty() {
+        return "none".to_string();
+    }
+    groups
+        .into_iter()
+        .map(|(g, cnt, rows)| {
+            if rows.is_empty() {
+                format!("{g}: {cnt} row(s)")
+            } else {
+                let row_str = rows
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{g}: {cnt} row(s) [rows: {row_str}]")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 fn evaluate_rule(dataset: &LoadedDataset, rule: &CustomValidationRule) -> RuleCheckResult {
-    let col_idx = dataset.headers.iter().position(|h| h == &rule.column);
-    let other_idx = rule
-        .param_b
-        .as_ref()
-        .and_then(|b| dataset.headers.iter().position(|h| h == b));
+    let Some(col_idx) = dataset.headers.iter().position(|h| h == &rule.column) else {
+        return RuleCheckResult {
+            rule_id: rule.id.clone(),
+            label: rule.label.clone(),
+            column: rule.column.clone(),
+            passed: 0,
+            failed: dataset.rows.len(),
+            sample_failures: vec![RuleFailureSample {
+                row_num: 0,
+                value: String::new(),
+                reason: format!("Column '{}' not found in active file.", rule.column),
+            }],
+        };
+    };
+
+    let other_name = rule.param_b.as_deref().unwrap_or("").trim();
+    let other_idx = if !other_name.is_empty() {
+        dataset.headers.iter().position(|h| h == other_name)
+    } else {
+        None
+    };
+
+    if rule.rule_type == ValidationRuleType::Regex && rule.param_a.trim().is_empty() {
+        return RuleCheckResult {
+            rule_id: rule.id.clone(),
+            label: rule.label.clone(),
+            column: rule.column.clone(),
+            passed: 0,
+            failed: dataset.rows.len(),
+            sample_failures: vec![RuleFailureSample {
+                row_num: 0,
+                value: String::new(),
+                reason: "Regex pattern is empty — pick a preset or enter a pattern.".to_string(),
+            }],
+        };
+    }
 
     let compiled_re = if rule.rule_type == ValidationRuleType::Regex {
-        Regex::new(&rule.param_a).ok()
+        match Regex::new(&rule.param_a) {
+            Ok(re) => Some(re),
+            Err(e) => {
+                return RuleCheckResult {
+                    rule_id: rule.id.clone(),
+                    label: rule.label.clone(),
+                    column: rule.column.clone(),
+                    passed: 0,
+                    failed: dataset.rows.len(),
+                    sample_failures: vec![RuleFailureSample {
+                        row_num: 0,
+                        value: rule.param_a.clone(),
+                        reason: format!("Invalid regex pattern: {e}"),
+                    }],
+                };
+            }
+        }
     } else {
         None
     };
@@ -169,50 +303,171 @@ fn evaluate_rule(dataset: &LoadedDataset, rule: &CustomValidationRule) -> RuleCh
     let allowed_enum: HashSet<String> = rule
         .param_a
         .split(',')
-        .map(|s| s.trim().to_lowercase())
+        .map(|s| normalize_cell_text(s).to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+
+    if rule.rule_type == ValidationRuleType::Enum && allowed_enum.is_empty() {
+        return RuleCheckResult {
+            rule_id: rule.id.clone(),
+            label: rule.label.clone(),
+            column: rule.column.clone(),
+            passed: 0,
+            failed: dataset.rows.len(),
+            sample_failures: vec![RuleFailureSample {
+                row_num: 0,
+                value: String::new(),
+                reason: "Allowed enum list is empty — enter comma-separated values.".to_string(),
+            }],
+        };
+    }
+
+    if rule.rule_type == ValidationRuleType::Conditional && other_idx.is_none() {
+        return RuleCheckResult {
+            rule_id: rule.id.clone(),
+            label: rule.label.clone(),
+            column: rule.column.clone(),
+            passed: 0,
+            failed: dataset.rows.len(),
+            sample_failures: vec![RuleFailureSample {
+                row_num: 0,
+                value: other_name.to_string(),
+                reason: format!("Target THEN column '{other_name}' not found in active file."),
+            }],
+        };
+    }
+
+    if rule.rule_type == ValidationRuleType::Compare && other_idx.is_none() {
+        return RuleCheckResult {
+            rule_id: rule.id.clone(),
+            label: rule.label.clone(),
+            column: rule.column.clone(),
+            passed: 0,
+            failed: dataset.rows.len(),
+            sample_failures: vec![RuleFailureSample {
+                row_num: 0,
+                value: other_name.to_string(),
+                reason: format!("Comparison column '{other_name}' not found in active file."),
+            }],
+        };
+    }
 
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut sample_failures = Vec::new();
 
     for (r_idx, row) in dataset.rows.iter().enumerate() {
-        let raw = col_idx.and_then(|i| row.get(i)).map(|s| s.trim()).unwrap_or("");
+        let raw_orig = row.get(col_idx).map(|s| s.as_str()).unwrap_or("");
+        let raw = normalize_cell_text(raw_orig);
         let fail_reason: Option<String> = match rule.rule_type {
             ValidationRuleType::NotNull => {
-                if raw.is_empty() { Some("Value is null/empty".to_string()) } else { None }
+                if is_null_like(&raw) {
+                    if raw.is_empty() {
+                        Some("Blank / empty value".to_string())
+                    } else {
+                        Some(format!("Null-like placeholder value ('{raw}')"))
+                    }
+                } else {
+                    None
+                }
             }
             ValidationRuleType::Regex => match &compiled_re {
-                Some(re) if re.is_match(raw) => None,
+                Some(re) if is_null_like(&raw) || re.is_match(&raw) => None,
                 Some(_) => Some(format!("Did not match /{}/", rule.param_a)),
                 None => Some("Invalid regex pattern".to_string()),
             },
             ValidationRuleType::Enum => {
-                if allowed_enum.contains(&raw.to_lowercase()) { None } else { Some("Value not in allowed enum list".to_string()) }
-            }
-            ValidationRuleType::MinMax => match raw.replace([',', '$'], "").parse::<f64>() {
-                Ok(v) => {
-                    let min_ok = rule.param_a.parse::<f64>().map_or(true, |m| v >= m);
-                    let max_ok = rule.param_b.as_deref().and_then(|s| s.parse::<f64>().ok()).map_or(true, |m| v <= m);
-                    if min_ok && max_ok { None } else { Some(format!("Value {v} out of range")) }
+                if allowed_enum.contains(&raw.to_lowercase()) {
+                    None
+                } else {
+                    let disp = if raw.is_empty() { "(empty)" } else { &raw };
+                    Some(format!("'{disp}' not in allowed set ({})", rule.param_a))
                 }
-                Err(_) => Some("Not numeric".to_string()),
-            },
+            }
+            ValidationRuleType::MinMax => {
+                let min_opt = if rule.param_a.trim().is_empty() {
+                    None
+                } else {
+                    rule.param_a.trim().parse::<f64>().ok()
+                };
+                let max_opt = rule
+                    .param_b
+                    .as_deref()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| s.parse::<f64>().ok());
+                if is_null_like(&raw) {
+                    Some("Blank/null value outside numeric range".to_string())
+                } else {
+                    match parse_numeric_cell(&raw) {
+                        Some(v) => {
+                            let min_ok = min_opt.map_or(true, |m| v >= m);
+                            let max_ok = max_opt.map_or(true, |m| v <= m);
+                            if min_ok && max_ok {
+                                None
+                            } else {
+                                Some(format!(
+                                    "Value {v} outside range [{}, {}]",
+                                    rule.param_a.trim(),
+                                    rule.param_b.as_deref().unwrap_or("inf").trim()
+                                ))
+                            }
+                        }
+                        None => Some(format!("Not a valid number ('{raw}')")),
+                    }
+                }
+            }
             ValidationRuleType::Length => {
                 let len = raw.chars().count();
-                let min_ok = rule.param_a.parse::<usize>().map_or(true, |m| len >= m);
-                let max_ok = rule.param_b.as_deref().and_then(|s| s.parse::<usize>().ok()).map_or(true, |m| len <= m);
-                if min_ok && max_ok { None } else { Some(format!("Length {len} out of bounds")) }
+                let min_ok = rule.param_a.trim().parse::<usize>().map_or(true, |m| len >= m);
+                let max_ok = rule
+                    .param_b
+                    .as_deref()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .map_or(true, |m| len <= m);
+                if min_ok && max_ok {
+                    None
+                } else {
+                    Some(format!("Length {len} out of bounds"))
+                }
             }
             ValidationRuleType::Conditional => {
-                if raw.eq_ignore_ascii_case(rule.param_a.trim()) {
-                    let target = other_idx.and_then(|i| row.get(i)).map(|s| s.trim()).unwrap_or("");
+                let trigger = normalize_cell_text(&rule.param_a);
+                let triggered = if trigger.is_empty() {
+                    is_null_like(&raw)
+                } else {
+                    raw.eq_ignore_ascii_case(&trigger)
+                };
+                if triggered {
+                    let target_raw = other_idx.and_then(|i| row.get(i)).map(|s| s.as_str()).unwrap_or("");
+                    let target = normalize_cell_text(target_raw);
+                    let disp = if target.is_empty() { "(empty)" } else { target.as_str() };
                     match rule.param_c.as_deref().unwrap_or("not_null") {
-                        "not_null" if target.is_empty() => Some("Required target column is empty".to_string()),
-                        "gt0" if target.parse::<f64>().map_or(true, |v| v <= 0.0) => Some("Target must be > 0".to_string()),
-                        "lt0" if target.parse::<f64>().map_or(true, |v| v >= 0.0) => Some("Target must be < 0".to_string()),
-                        "eq" if target != rule.param_d.as_deref().unwrap_or("") => Some("Target did not match expected value".to_string()),
+                        "not_null" if is_null_like(&target) => Some(format!(
+                            "When {}='{trigger}', {other_name} must not be null (found '{disp}')",
+                            rule.column
+                        )),
+                        "gt0" if parse_numeric_cell(&target).map_or(true, |v| v <= 0.0) => Some(format!(
+                            "When {}='{trigger}', {other_name} must be > 0 (found '{disp}')",
+                            rule.column
+                        )),
+                        "lt0" if parse_numeric_cell(&target).map_or(true, |v| v >= 0.0) => Some(format!(
+                            "When {}='{trigger}', {other_name} must be < 0 (found '{disp}')",
+                            rule.column
+                        )),
+                        "eq" => {
+                            let expected = normalize_cell_text(rule.param_d.as_deref().unwrap_or(""));
+                            if !target.eq_ignore_ascii_case(&expected) {
+                                Some(format!(
+                                    "When {}='{trigger}', {other_name} must equal '{expected}' (found '{disp}')",
+                                    rule.column
+                                ))
+                            } else {
+                                None
+                            }
+                        }
                         _ => None,
                     }
                 } else {
@@ -220,33 +475,39 @@ fn evaluate_rule(dataset: &LoadedDataset, rule: &CustomValidationRule) -> RuleCh
                 }
             }
             ValidationRuleType::Compare => {
-                let other = other_idx.and_then(|i| row.get(i)).map(|s| s.trim()).unwrap_or("");
-                let op = rule.param_a.as_str();
-                match (raw.parse::<f64>(), other.parse::<f64>()) {
-                    (Ok(a), Ok(b)) => {
-                        let ok = match op {
-                            ">=" => a >= b,
-                            "<=" => a <= b,
-                            ">" => a > b,
-                            "<" => a < b,
-                            "==" => (a - b).abs() < f64::EPSILON,
-                            "!=" => (a - b).abs() >= f64::EPSILON,
-                            _ => true,
-                        };
-                        if ok { None } else { Some(format!("Failed {a} {op} {b}")) }
-                    }
+                let other = other_idx
+                    .and_then(|i| row.get(i))
+                    .map(|s| normalize_cell_text(s))
+                    .unwrap_or_default();
+                let op = if rule.param_a.trim().is_empty() { ">=" } else { rule.param_a.trim() };
+                let ok = match (parse_numeric_cell(&raw), parse_numeric_cell(&other)) {
+                    (Some(a), Some(b)) => match op {
+                        ">=" => a >= b,
+                        "<=" => a <= b,
+                        ">" => a > b,
+                        "<" => a < b,
+                        "==" => (a - b).abs() < f64::EPSILON,
+                        "!=" => (a - b).abs() >= f64::EPSILON,
+                        _ => true,
+                    },
                     _ => {
-                        let ok = match op {
-                            ">=" => raw >= other,
-                            "<=" => raw <= other,
-                            ">" => raw > other,
-                            "<" => raw < other,
-                            "==" => raw == other,
-                            "!=" => raw != other,
+                        let lhs = raw.to_lowercase();
+                        let rhs = other.to_lowercase();
+                        match op {
+                            ">=" => lhs >= rhs,
+                            "<=" => lhs <= rhs,
+                            ">" => lhs > rhs,
+                            "<" => lhs < rhs,
+                            "==" => lhs == rhs,
+                            "!=" => lhs != rhs,
                             _ => true,
-                        };
-                        if ok { None } else { Some(format!("Failed '{raw}' {op} '{other}'")) }
+                        }
                     }
+                };
+                if ok {
+                    None
+                } else {
+                    Some(format!("Failed {} ('{raw}') {op} {other_name} ('{other}')", rule.column))
                 }
             }
         };
@@ -256,9 +517,10 @@ fn evaluate_rule(dataset: &LoadedDataset, rule: &CustomValidationRule) -> RuleCh
             Some(reason) => {
                 failed += 1;
                 if sample_failures.len() < 10 {
+                    let disp_val = if raw_orig.is_empty() { "(empty)".to_string() } else { raw_orig.to_string() };
                     sample_failures.push(RuleFailureSample {
                         row_num: r_idx + 2,
-                        value: raw.to_string(),
+                        value: disp_val,
                         reason,
                     });
                 }

@@ -117,9 +117,9 @@ use cleanquery_engine::{
 };
 use cleanquery_formats::{load_dataset_with_progress, IngestProgressUpdate, LoadedDataset};
 use cleanquery_rules::{
-    apply_cast_to_cell, execute_transform_with_progress, lossy_warning, run_custom_rules,
-    run_pk_check, validate_and_normalize_default, CastProgressUpdate, PkCheckResult, RuleCheckResult,
-    TransformOutput,
+    apply_cast_to_cell, execute_transform_with_progress, format_rejection_breakdown, lossy_warning,
+    run_custom_rules, run_pk_check, validate_and_normalize_default, CastProgressUpdate,
+    PkCheckResult, RuleCheckResult, TransformOutput,
 };
 use eframe::egui::{
     self, Color32, FontId, Pos2, Rect, RichText, Rounding, Stroke, TextStyle, TextureHandle,
@@ -329,6 +329,8 @@ pub struct CleanQueryApp {
     new_rule_label: String,
     new_rule_param_a: String,
     new_rule_param_b: String,
+    new_rule_param_c: String,
+    new_rule_param_d: String,
 
     // Form Filters
     health_filter: HealthFilter,
@@ -413,6 +415,8 @@ impl CleanQueryApp {
             new_rule_label: String::new(),
             new_rule_param_a: String::new(),
             new_rule_param_b: String::new(),
+            new_rule_param_c: "not_null".to_string(),
+            new_rule_param_d: String::new(),
             health_filter: HealthFilter::All,
             summary_tab: SummaryTab::Columns,
             summary_search: String::new(),
@@ -579,6 +583,57 @@ impl CleanQueryApp {
             FormAudit::new(self.audit_sink.clone(), "IngestEngine")
                 .error(ErrorCode::CfgFileTooLarge, err_msg);
             return;
+        }
+
+        let tpl_dir_audit = if self.config.templates_dir.trim().is_empty() {
+            "templates"
+        } else {
+            self.config.templates_dir.trim()
+        };
+        match self.template_mode {
+            TemplateMode::None => {
+                FormAudit::new(self.audit_sink.clone(), "IngestEngine").info(format!(
+                    "Pre-ingest template check for '{file_label}': No Template selected (ad-hoc run using auto-inferred column types)."
+                ));
+            }
+            TemplateMode::Existing => {
+                if let Some((tpl_path, tpl)) = self.templates.get(self.selected_template_idx) {
+                    FormAudit::new(self.audit_sink.clone(), "IngestEngine").info(format!(
+                        "Pre-ingest template check for '{file_label}': Existing Template — name='{}' (v{}), path='{}' ({} PK, {} rules, {} casts).",
+                        tpl.name,
+                        tpl.version,
+                        tpl_path.display(),
+                        tpl.pk_columns.len(),
+                        tpl.custom_rules.len(),
+                        tpl.cast_rules.len()
+                    ));
+                } else {
+                    FormAudit::new(self.audit_sink.clone(), "IngestEngine").warn(
+                        ErrorCode::TemplateInvalid,
+                        format!("Pre-ingest template check for '{file_label}': Existing Template mode selected, but no template found in '{tpl_dir_audit}'."),
+                    );
+                }
+            }
+            TemplateMode::New => {
+                let new_name = self.new_template_name.trim();
+                let slug = slugify(new_name);
+                let new_path = PathBuf::from(tpl_dir_audit).join(format!("{slug}.json"));
+                let desc_part = if self.new_template_desc.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(", description='{}'", self.new_template_desc.trim())
+                };
+                FormAudit::new(self.audit_sink.clone(), "IngestEngine").info(format!(
+                    "Pre-ingest template check for '{file_label}': Create New Template — name='{new_name}', path='{}'{desc_part}.",
+                    new_path.display()
+                ));
+            }
+            TemplateMode::Unset => {
+                FormAudit::new(self.audit_sink.clone(), "IngestEngine").warn(
+                    ErrorCode::TemplateInvalid,
+                    format!("Pre-ingest template check for '{file_label}': Template mode unset."),
+                );
+            }
         }
 
         FormAudit::new(self.audit_sink.clone(), "IngestEngine").info(format!(
@@ -757,6 +812,7 @@ impl CleanQueryApp {
             };
             let tpl_path = PathBuf::from(tpl_dir).join(format!("{slug}.json"));
             let _ = save_template(&tpl_path, &tpl);
+            let saved_path_str = tpl_path.display().to_string();
             self.templates.insert(0, (tpl_path, tpl));
             self.selected_template_idx = 0;
             self.active_template_idx = Some(0);
@@ -767,7 +823,7 @@ impl CleanQueryApp {
             self.dedup_policy = DedupPolicy::None;
             self.custom_rules = Vec::new();
             self.cast_rules = default_casts;
-            log.action(format!("Created & saved new rule template '{name}' v1."));
+            log.action(format!("Created & saved new rule template '{name}' v1 at '{saved_path_str}'."));
         } else {
             self.pk_columns = ds.headers.iter().take(1).cloned().collect();
             self.dedup_policy = DedupPolicy::None;
@@ -981,12 +1037,22 @@ impl CleanQueryApp {
                     ctx.request_repaint();
                 },
             );
-            FormAudit::new(audit_sink, "SchemaCast").info(format!(
+            FormAudit::new(audit_sink.clone(), "SchemaCast").info(format!(
                 "Schema & type casting finished — Clean: {}, Rejected: {}, Lossy: {}.",
                 out.summary.clean_rows,
                 out.summary.rejected_rows,
                 out.summary.lossy_conversions
             ));
+            if !out.rejected_rows.is_empty() {
+                FormAudit::new(audit_sink, "SchemaCast").warn(
+                    ErrorCode::CastTypeFailed,
+                    format!(
+                        "[E-REJ-GRP] Rejected rows grouped by reason ({} total): {}",
+                        out.rejected_rows.len(),
+                        format_rejection_breakdown(&out.rejected_rows)
+                    ),
+                );
+            }
             if !worker_cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(CastWorkerMsg::Finished(sig, Arc::new(out)));
                 ctx.request_repaint();
@@ -1039,6 +1105,28 @@ impl CleanQueryApp {
         let rule_results = self.rule_results.clone();
         let out_dir = PathBuf::from(&self.export_out_dir);
         let export_format = self.export_format.clone();
+
+        FormAudit::new(audit_sink.clone(), "ExportEngine").action(format!(
+            "Started export: format={}, dir='{}', dedup={:?}, pk=[{}], cached_clean={}, cached_rejected={}.",
+            export_format,
+            out_dir.display(),
+            self.dedup_policy,
+            if self.pk_columns.is_empty() { "none".to_string() } else { self.pk_columns.join(", ") },
+            cached_out.as_ref().map(|o| o.clean_rows.len()).unwrap_or(ds.total_rows),
+            cached_out.as_ref().map(|o| o.rejected_rows.len()).unwrap_or(0)
+        ));
+        if let Some(out) = cached_out.as_ref() {
+            if !out.rejected_rows.is_empty() {
+                FormAudit::new(audit_sink.clone(), "ExportEngine").warn(
+                    ErrorCode::CastTypeFailed,
+                    format!(
+                        "[E-REJ-GRP] Export quarantine breakdown ({} rejected row(s)): {}",
+                        out.rejected_rows.len(),
+                        format_rejection_breakdown(&out.rejected_rows)
+                    ),
+                );
+            }
+        }
 
         std::thread::spawn(move || {
             let res = export_loaded_dataset_streaming(
@@ -1622,10 +1710,17 @@ impl CleanQueryApp {
             ui.colored_label(AMBER_TEXT, RichText::new(format!("{warn} Warnings")).strong());
             ui.colored_label(RED_TEXT, RichText::new(format!("{fail} Failed")).strong());
             ui.separator();
+            let prev_hf = self.health_filter;
             ui.selectable_value(&mut self.health_filter, HealthFilter::All, "All");
             ui.selectable_value(&mut self.health_filter, HealthFilter::Fail, "Fail");
             ui.selectable_value(&mut self.health_filter, HealthFilter::Warn, "Warn");
             ui.selectable_value(&mut self.health_filter, HealthFilter::Pass, "Pass");
+            if self.health_filter != prev_hf {
+                FormAudit::new(self.audit_sink.clone(), "HealthCheck").action(format!(
+                    "Filter changed: {:?} -> {:?}.",
+                    prev_hf, self.health_filter
+                ));
+            }
         });
         ui.separator();
 
@@ -1670,8 +1765,15 @@ impl CleanQueryApp {
         };
 
         ui.horizontal_wrapped(|ui| {
+            let prev_tab = self.summary_tab;
             ui.selectable_value(&mut self.summary_tab, SummaryTab::Columns, format!("Column Profile ({})", ds.profiles.len()));
             ui.selectable_value(&mut self.summary_tab, SummaryTab::Preview, "Raw Preview (25 rows)");
+            if self.summary_tab != prev_tab {
+                FormAudit::new(self.audit_sink.clone(), "FileSummary").action(format!(
+                    "Tab switched: {:?} -> {:?}.",
+                    prev_tab, self.summary_tab
+                ));
+            }
             ui.separator();
             if self.summary_tab == SummaryTab::Columns {
                 ui.add(
@@ -1680,7 +1782,12 @@ impl CleanQueryApp {
                         .hint_text("Filter columns..."),
                 );
             } else {
-                ui.checkbox(&mut self.mask_pii_preview, "Mask PII");
+                if ui.checkbox(&mut self.mask_pii_preview, "Mask PII").changed() {
+                    FormAudit::new(self.audit_sink.clone(), "FileSummary").action(format!(
+                        "Preview PII masking set to {}.",
+                        self.mask_pii_preview
+                    ));
+                }
             }
         });
         ui.separator();
@@ -1750,7 +1857,84 @@ impl CleanQueryApp {
             return;
         }
         let headers = self.dataset.as_ref().unwrap().headers.clone();
+        if !headers.is_empty() && self.new_rule_col_idx >= headers.len() {
+            self.new_rule_col_idx = 0;
+        }
         let mut dirty = false;
+        let dedup_desc = |p: DedupPolicy| -> &'static str {
+            match p {
+                DedupPolicy::None => "keep all rows and only report duplicates",
+                DedupPolicy::KeepFirst => "keep first occurrence and quarantine later duplicates",
+                DedupPolicy::KeepLast => "keep last occurrence and quarantine earlier duplicates",
+                DedupPolicy::QuarantineAllDups => "quarantine every row belonging to a duplicate key group",
+            }
+        };
+        let log_pk = |sink: &Arc<HashChainAuditSink>, res: &PkCheckResult, policy: DedupPolicy| {
+            let sample_txt = if res.sample_duplicates.is_empty() {
+                "none".to_string()
+            } else {
+                res.sample_duplicates
+                    .iter()
+                    .take(5)
+                    .map(|s| {
+                        let rs = s.rows.iter().take(5).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+                        format!("'{}' (x{} at rows [{}])", s.key, s.count, rs)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            let summary = format!(
+                "PK check on [{}] (policy={:?} — {}): total_rows={}, unique_keys={}, dup_groups={}, extra_dup_rows={}, null_key_rows={}. Samples: {}",
+                if res.columns.is_empty() { "none".to_string() } else { res.columns.join(", ") },
+                policy,
+                dedup_desc(policy),
+                res.total_rows,
+                res.unique_keys,
+                res.duplicate_key_groups,
+                res.duplicate_row_count,
+                res.null_key_rows,
+                sample_txt
+            );
+            if res.duplicate_row_count > 0 && policy == DedupPolicy::None {
+                FormAudit::new(sink.clone(), "PkChecks").warn(ErrorCode::RulePkDuplicate, format!("UNRESOLVED DUPLICATES — {summary}"));
+            } else if res.duplicate_row_count > 0 {
+                FormAudit::new(sink.clone(), "PkChecks").warn(ErrorCode::RulePkDuplicate, format!("DUPLICATES FOUND (policy active) — {summary}"));
+            } else {
+                FormAudit::new(sink.clone(), "PkChecks").info(summary);
+            }
+        };
+        let log_rules = |sink: &Arc<HashChainAuditSink>, results: &[RuleCheckResult]| {
+            if results.is_empty() {
+                FormAudit::new(sink.clone(), "PkChecks").info("Validation rules run: 0 active rules evaluated.");
+                return;
+            }
+            for r in results {
+                let sample_txt = if r.sample_failures.is_empty() {
+                    "none".to_string()
+                } else {
+                    r.sample_failures
+                        .iter()
+                        .take(5)
+                        .map(|f| format!("row {}: '{}' ({})", f.row_num, f.value, f.reason))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                };
+                if r.failed > 0 {
+                    FormAudit::new(sink.clone(), "PkChecks").warn(
+                        ErrorCode::CastTypeFailed,
+                        format!(
+                            "[E-VAL-FAIL] Rule '{}' ({}): {} passed, {} failed. Samples: {}",
+                            r.label, r.column, r.passed, r.failed, sample_txt
+                        ),
+                    );
+                } else {
+                    FormAudit::new(sink.clone(), "PkChecks").info(format!(
+                        "Rule '{}' ({}): {} passed, 0 failed.",
+                        r.label, r.column, r.passed
+                    ));
+                }
+            }
+        };
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(RichText::new("01. Composite Primary Key & Deduplication Policy").strong().color(EMERALD_DARK).size(fs + 2.0));
@@ -1772,8 +1956,27 @@ impl CleanQueryApp {
                             if ui.add(btn).clicked() {
                                 if active {
                                     self.pk_columns.retain(|c| c != col);
+                                    FormAudit::new(self.audit_sink.clone(), "PkChecks").action(format!(
+                                        "Removed PK column '{}'. Active PK: [{}].",
+                                        col,
+                                        self.pk_columns.join(", ")
+                                    ));
                                 } else {
                                     self.pk_columns.push(col.clone());
+                                    FormAudit::new(self.audit_sink.clone(), "PkChecks").action(format!(
+                                        "Added PK column '{}'. Active PK: [{}].",
+                                        col,
+                                        self.pk_columns.join(", ")
+                                    ));
+                                }
+                                if let Some(ds) = &self.dataset {
+                                    if self.pk_columns.is_empty() {
+                                        self.pk_result = None;
+                                    } else {
+                                        let res = run_pk_check(ds, &self.pk_columns);
+                                        log_pk(&self.audit_sink, &res, self.dedup_policy);
+                                        self.pk_result = Some(res);
+                                    }
                                 }
                                 dirty = true;
                             }
@@ -1806,8 +2009,9 @@ impl CleanQueryApp {
                             );
                             if resolved {
                                 ui.label(format!(
-                                    "Deduplication policy is set to {:?} — duplicates will be handled on export.",
-                                    self.dedup_policy
+                                    "Deduplication policy is set to {:?} ({}) — duplicates will be handled on export.",
+                                    self.dedup_policy,
+                                    dedup_desc(self.dedup_policy)
                                 ));
                             } else {
                                 ui.label("Please select a Deduplication Policy in Step 2 below (for example KeepFirst or KeepLast) to resolve duplicates.");
@@ -1828,6 +2032,7 @@ impl CleanQueryApp {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Step 2 — Deduplication Policy:").strong().color(SLATE_TEXT));
+                let prev_policy = self.dedup_policy;
                 egui::ComboBox::from_id_salt("dedup_combo")
                     .selected_text(format!("{:?}", self.dedup_policy))
                     .width(220.0)
@@ -1839,13 +2044,21 @@ impl CleanQueryApp {
                             (DedupPolicy::QuarantineAllDups, "Quarantine all duplicates"),
                         ] {
                             if ui.selectable_value(&mut self.dedup_policy, p, label).changed() {
+                                FormAudit::new(self.audit_sink.clone(), "PkChecks").action(format!(
+                                    "Deduplication policy changed: {:?} -> {:?} ({}).",
+                                    prev_policy,
+                                    self.dedup_policy,
+                                    dedup_desc(self.dedup_policy)
+                                ));
                                 dirty = true;
                             }
                         }
                     });
                 if ui.add(primary_button("Run Key Check", scale)).clicked() {
                     if let Some(ds) = &self.dataset {
-                        self.pk_result = Some(run_pk_check(ds, &self.pk_columns));
+                        let res = run_pk_check(ds, &self.pk_columns);
+                        log_pk(&self.audit_sink, &res, self.dedup_policy);
+                        self.pk_result = Some(res);
                     }
                 }
             });
@@ -1856,6 +2069,17 @@ impl CleanQueryApp {
                     "Unique: {} | Dup Groups: {} | Extra Dup Rows: {} | Null Keys: {}",
                     res.unique_keys, res.duplicate_key_groups, res.duplicate_row_count, res.null_key_rows
                 ));
+                if !res.sample_duplicates.is_empty() {
+                    ui.add_space(4.0);
+                    for s in res.sample_duplicates.iter().take(5) {
+                        let rs = s.rows.iter().take(6).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+                        ui.label(
+                            RichText::new(format!("  Dup key '{}' — {} row(s) [rows: {}]", s.key, s.count, rs))
+                                .color(AMBER_TEXT)
+                                .small(),
+                        );
+                    }
+                }
             }
 
             ui.add_space(16.0);
@@ -1868,15 +2092,16 @@ impl CleanQueryApp {
                 let col_name = headers.get(self.new_rule_col_idx).cloned().unwrap_or_default();
                 egui::ComboBox::from_id_salt("rule_col_combo")
                     .selected_text(&col_name)
-                    .width(190.0)
+                    .width(180.0)
                     .show_ui(ui, |ui| {
                         for (i, h) in headers.iter().enumerate() {
                             ui.selectable_value(&mut self.new_rule_col_idx, i, h);
                         }
                     });
+                let prev_type = self.new_rule_type;
                 egui::ComboBox::from_id_salt("rule_type_combo")
                     .selected_text(format!("{:?}", self.new_rule_type))
-                    .width(160.0)
+                    .width(150.0)
                     .show_ui(ui, |ui| {
                         for t in [
                             ValidationRuleType::NotNull,
@@ -1890,59 +2115,423 @@ impl CleanQueryApp {
                             ui.selectable_value(&mut self.new_rule_type, t, format!("{t:?}"));
                         }
                     });
-                ui.add(egui::TextEdit::singleline(&mut self.new_rule_param_a).desired_width(180.0).hint_text("Param A"));
-                ui.add(egui::TextEdit::singleline(&mut self.new_rule_param_b).desired_width(180.0).hint_text("Param B"));
-                if ui.add(secondary_button("+ Add Rule", scale)).clicked() && !col_name.is_empty() {
-                    self.custom_rules.push(CustomValidationRule {
+                if self.new_rule_type != prev_type {
+                    self.new_rule_param_a = if self.new_rule_type == ValidationRuleType::Compare {
+                        ">=".to_string()
+                    } else {
+                        String::new()
+                    };
+                    self.new_rule_param_b = if matches!(self.new_rule_type, ValidationRuleType::Conditional | ValidationRuleType::Compare) {
+                        headers.first().cloned().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    self.new_rule_param_c = "not_null".to_string();
+                    self.new_rule_param_d.clear();
+                }
+
+                match self.new_rule_type {
+                    ValidationRuleType::NotNull => {}
+                    ValidationRuleType::Regex => {
+                        ui.add(egui::TextEdit::singleline(&mut self.new_rule_param_a).desired_width(210.0).hint_text("Regex pattern e.g. ^[^@]+@[^@]+$"));
+                    }
+                    ValidationRuleType::MinMax => {
+                        ui.add(egui::TextEdit::singleline(&mut self.new_rule_param_a).desired_width(110.0).hint_text("Min (e.g. 0)"));
+                        ui.add(egui::TextEdit::singleline(&mut self.new_rule_param_b).desired_width(110.0).hint_text("Max (e.g. 1000)"));
+                    }
+                    ValidationRuleType::Enum => {
+                        ui.add(egui::TextEdit::singleline(&mut self.new_rule_param_a).desired_width(230.0).hint_text("Allowed CSV e.g. USD,EUR,GBP"));
+                    }
+                    ValidationRuleType::Length => {
+                        ui.add(egui::TextEdit::singleline(&mut self.new_rule_param_a).desired_width(110.0).hint_text("Min len"));
+                        ui.add(egui::TextEdit::singleline(&mut self.new_rule_param_b).desired_width(110.0).hint_text("Max len"));
+                    }
+                    ValidationRuleType::Conditional => {
+                        ui.add(egui::TextEdit::singleline(&mut self.new_rule_param_a).desired_width(130.0).hint_text("WHEN col == val"));
+                        let cur_b = if headers.contains(&self.new_rule_param_b) {
+                            self.new_rule_param_b.clone()
+                        } else {
+                            headers.first().cloned().unwrap_or_default()
+                        };
+                        self.new_rule_param_b = cur_b.clone();
+                        egui::ComboBox::from_id_salt("rule_cond_col_combo")
+                            .selected_text(format!("THEN: {cur_b}"))
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                for h in &headers {
+                                    ui.selectable_value(&mut self.new_rule_param_b, h.clone(), h);
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("rule_cond_op_combo")
+                            .selected_text(self.new_rule_param_c.as_str())
+                            .width(110.0)
+                            .show_ui(ui, |ui| {
+                                for (op, lbl) in [
+                                    ("not_null", "Not Null"),
+                                    ("gt0", "> 0"),
+                                    ("lt0", "< 0"),
+                                    ("eq", "Equals"),
+                                ] {
+                                    ui.selectable_value(&mut self.new_rule_param_c, op.to_string(), lbl);
+                                }
+                            });
+                        if self.new_rule_param_c == "eq" {
+                            ui.add(egui::TextEdit::singleline(&mut self.new_rule_param_d).desired_width(120.0).hint_text("Expected value"));
+                        }
+                    }
+                    ValidationRuleType::Compare => {
+                        if self.new_rule_param_a.trim().is_empty() {
+                            self.new_rule_param_a = ">=".to_string();
+                        }
+                        egui::ComboBox::from_id_salt("rule_cmp_op_combo")
+                            .selected_text(self.new_rule_param_a.as_str())
+                            .width(75.0)
+                            .show_ui(ui, |ui| {
+                                for op in [">=", "<=", ">", "<", "==", "!="] {
+                                    ui.selectable_value(&mut self.new_rule_param_a, op.to_string(), op);
+                                }
+                            });
+                        let cur_b = if headers.contains(&self.new_rule_param_b) {
+                            self.new_rule_param_b.clone()
+                        } else {
+                            headers.first().cloned().unwrap_or_default()
+                        };
+                        self.new_rule_param_b = cur_b.clone();
+                        egui::ComboBox::from_id_salt("rule_cmp_col_combo")
+                            .selected_text(cur_b)
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                for h in &headers {
+                                    ui.selectable_value(&mut self.new_rule_param_b, h.clone(), h);
+                                }
+                            });
+                    }
+                }
+
+                ui.add(egui::TextEdit::singleline(&mut self.new_rule_label).desired_width(160.0).hint_text("Label (optional)"));
+
+                if ui.add(primary_button("+ Evaluate Rule", scale)).clicked() && !col_name.is_empty() {
+                    let rule_type = self.new_rule_type;
+                    let safe_param_b = match rule_type {
+                        ValidationRuleType::Conditional | ValidationRuleType::Compare => {
+                            if headers.contains(&self.new_rule_param_b) {
+                                Some(self.new_rule_param_b.clone())
+                            } else {
+                                headers.first().cloned()
+                            }
+                        }
+                        ValidationRuleType::NotNull | ValidationRuleType::Regex | ValidationRuleType::Enum => None,
+                        _ => {
+                            if self.new_rule_param_b.trim().is_empty() { None } else { Some(self.new_rule_param_b.trim().to_string()) }
+                        }
+                    };
+                    let rule = CustomValidationRule {
                         id: format!("r-{}", Utc::now().timestamp_millis()),
                         column: col_name.clone(),
-                        rule_type: self.new_rule_type,
+                        rule_type,
                         label: if self.new_rule_label.trim().is_empty() {
-                            format!("{col_name} {:?}", self.new_rule_type)
+                            format!("{col_name} {rule_type:?}")
                         } else {
                             self.new_rule_label.trim().to_string()
                         },
                         param_a: self.new_rule_param_a.clone(),
-                        param_b: if self.new_rule_param_b.is_empty() { None } else { Some(self.new_rule_param_b.clone()) },
-                        param_c: None,
-                        param_d: None,
+                        param_b: safe_param_b,
+                        param_c: if rule_type == ValidationRuleType::Conditional { Some(self.new_rule_param_c.clone()) } else { None },
+                        param_d: if rule_type == ValidationRuleType::Conditional && self.new_rule_param_c == "eq" {
+                            Some(self.new_rule_param_d.clone())
+                        } else {
+                            None
+                        },
                         enabled: true,
-                    });
+                    };
+                    FormAudit::new(self.audit_sink.clone(), "PkChecks").action(format!(
+                        "Added validation rule '{}' on '{}' [{:?} | a='{}' | b='{}' | c='{}' | d='{}'].",
+                        rule.label,
+                        rule.column,
+                        rule.rule_type,
+                        rule.param_a,
+                        rule.param_b.as_deref().unwrap_or(""),
+                        rule.param_c.as_deref().unwrap_or(""),
+                        rule.param_d.as_deref().unwrap_or("")
+                    ));
+                    self.custom_rules.push(rule);
                     self.new_rule_label.clear();
-                    self.new_rule_param_a.clear();
-                    self.new_rule_param_b.clear();
-                    dirty = true;
-                }
-                if ui.add(primary_button("Run Rules", scale)).clicked() {
-                    if let Some(ds) = &self.dataset {
-                        self.rule_results = run_custom_rules(ds, &self.custom_rules);
+                    if rule_type != ValidationRuleType::Compare {
+                        self.new_rule_param_a.clear();
                     }
+                    if !matches!(rule_type, ValidationRuleType::Conditional | ValidationRuleType::Compare) {
+                        self.new_rule_param_b.clear();
+                    }
+                    self.new_rule_param_d.clear();
+                    if let Some(ds) = &self.dataset {
+                        let results = run_custom_rules(ds, &self.custom_rules);
+                        log_rules(&self.audit_sink, &results);
+                        self.rule_results = results;
+                    }
+                    dirty = true;
                 }
             });
 
+            if self.new_rule_type == ValidationRuleType::NotNull {
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new("Detects blanks, whitespace-only cells (including NBSP/zero-width), and null tokens: null, N/A, #N/A, NA, None, NaN, nil, undefined.")
+                        .color(SLATE_MUTED)
+                        .small(),
+                );
+            }
+
             ui.add_space(10.0);
             let mut remove_idx: Option<usize> = None;
-            for (idx, rule) in self.custom_rules.iter_mut().enumerate() {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.checkbox(&mut rule.enabled, &rule.label).changed() {
-                        dirty = true;
+            let mut toggled_msg: Option<String> = None;
+            let mut need_rerun = false;
+            if !self.custom_rules.is_empty() {
+                ui.label(RichText::new(format!("Active Rules & Evaluation Results ({})", self.custom_rules.len())).strong().color(SLATE_TEXT));
+                ui.add_space(4.0);
+                egui::Grid::new("pk_active_rules_grid")
+                    .striped(true)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("On").strong().color(EMERALD_DARK));
+                        ui.label(RichText::new("Rule Label").strong().color(EMERALD_DARK));
+                        ui.label(RichText::new("Column").strong().color(EMERALD_DARK));
+                        ui.label(RichText::new("Check Type").strong().color(EMERALD_DARK));
+                        ui.label(RichText::new("Options / Criteria").strong().color(EMERALD_DARK));
+                        ui.label(RichText::new("Passed").strong().color(EMERALD_DARK));
+                        ui.label(RichText::new("Failed").strong().color(EMERALD_DARK));
+                        ui.label(RichText::new("Del").strong().color(EMERALD_DARK));
+                        ui.end_row();
+
+                        for (idx, rule) in self.custom_rules.iter_mut().enumerate() {
+                            if ui.checkbox(&mut rule.enabled, "").changed() {
+                                toggled_msg = Some(format!(
+                                    "Validation rule '{}' ({} · {:?}) {}.",
+                                    rule.label,
+                                    rule.column,
+                                    rule.rule_type,
+                                    if rule.enabled { "enabled" } else { "disabled" }
+                                ));
+                                need_rerun = true;
+                                dirty = true;
+                            }
+                            ui.label(&rule.label);
+                            ui.monospace(&rule.column);
+                            ui.monospace(format!("{:?}", rule.rule_type));
+                            let criteria = match rule.rule_type {
+                                ValidationRuleType::NotNull => "Not blank / null token".to_string(),
+                                ValidationRuleType::Conditional => format!(
+                                    "WHEN '{}' -> THEN {} {} {}",
+                                    rule.param_a,
+                                    rule.param_b.as_deref().unwrap_or(""),
+                                    rule.param_c.as_deref().unwrap_or("not_null"),
+                                    rule.param_d.as_deref().unwrap_or("")
+                                ),
+                                ValidationRuleType::Compare => format!(
+                                    "{} {}",
+                                    if rule.param_a.is_empty() { ">=" } else { &rule.param_a },
+                                    rule.param_b.as_deref().unwrap_or("")
+                                ),
+                                ValidationRuleType::MinMax | ValidationRuleType::Length => format!(
+                                    "[{}, {}]",
+                                    if rule.param_a.is_empty() { "-inf" } else { &rule.param_a },
+                                    rule.param_b.as_deref().filter(|s| !s.is_empty()).unwrap_or("inf")
+                                ),
+                                _ => if rule.param_a.is_empty() { "-".to_string() } else { rule.param_a.clone() },
+                            };
+                            ui.monospace(criteria);
+                            if !rule.enabled {
+                                ui.label("-");
+                                ui.label(RichText::new("Disabled").color(SLATE_MUTED).italics());
+                            } else if let Some(res) = self.rule_results.iter().find(|r| r.rule_id == rule.id) {
+                                ui.colored_label(EMERALD_DARK, res.passed.to_string());
+                                ui.colored_label(
+                                    if res.failed > 0 { RED_TEXT } else { SLATE_MUTED },
+                                    RichText::new(res.failed.to_string()).strong(),
+                                );
+                            } else {
+                                ui.label("-");
+                                ui.label(RichText::new("Pending").color(AMBER_TEXT).small());
+                            }
+                            if ui.add(danger_button("Delete", scale)).clicked() {
+                                remove_idx = Some(idx);
+                            }
+                            ui.end_row();
+                        }
+                    });
+
+                for rule in &self.custom_rules {
+                    if rule.enabled {
+                        if let Some(res) = self.rule_results.iter().find(|r| r.rule_id == rule.id) {
+                            if res.failed > 0 && !res.sample_failures.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(format!("Sample failures — {} ({} failing):", rule.label, res.failed)).strong().color(RED_DARK).small());
+                                for f in res.sample_failures.iter().take(5) {
+                                    ui.label(
+                                        RichText::new(format!("    Row {}: '{}' — {}", f.row_num, f.value, f.reason))
+                                            .color(RED_TEXT)
+                                            .small(),
+                                    );
+                                }
+                            }
+                        }
                     }
-                    ui.label(RichText::new(format!("({} · {:?})", rule.column, rule.rule_type)).color(SLATE_MUTED));
-                    if let Some(res) = self.rule_results.iter().find(|r| r.rule_id == rule.id) {
-                        ui.colored_label(
-                            if res.failed > 0 { RED_TEXT } else { EMERALD_DARK },
-                            format!("{} ok / {} fail", res.passed, res.failed),
-                        );
-                    }
-                    if ui.add(danger_button("Delete", scale)).clicked() {
-                        remove_idx = Some(idx);
-                    }
-                });
+                }
+            }
+            if let Some(msg) = toggled_msg {
+                FormAudit::new(self.audit_sink.clone(), "PkChecks").action(msg);
             }
             if let Some(idx) = remove_idx {
-                self.custom_rules.remove(idx);
+                let removed = self.custom_rules.remove(idx);
+                FormAudit::new(self.audit_sink.clone(), "PkChecks").action(format!(
+                    "Deleted validation rule '{}' ({} · {:?}).",
+                    removed.label, removed.column, removed.rule_type
+                ));
+                need_rerun = true;
                 dirty = true;
             }
+            if need_rerun {
+                if let Some(ds) = &self.dataset {
+                    let results = run_custom_rules(ds, &self.custom_rules);
+                    log_rules(&self.audit_sink, &results);
+                    self.rule_results = results;
+                }
+            }
+
+            if let Some(ds) = &self.dataset {
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Column Profile — Active File ({} · {} rows · {} cols)",
+                        ds.file_name,
+                        ds.total_rows,
+                        ds.profiles.len()
+                    ))
+                    .strong()
+                    .color(EMERALD_DARK)
+                    .size(fs + 0.5),
+                );
+                ui.label(RichText::new("Click any column row button to select it as Primary Column above.").color(SLATE_MUTED).small());
+                ui.add_space(4.0);
+                egui::ScrollArea::horizontal().id_salt("pk_col_profile_scroll").show(ui, |ui| {
+                    egui::Grid::new("pk_col_profile_grid").striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
+                        ui.label(RichText::new("#").strong().color(EMERALD_DARK));
+                        ui.label(RichText::new("Column").strong().color(EMERALD_DARK));
+                        ui.label(RichText::new("Inferred Type").strong().color(EMERALD_DARK));
+                        ui.label(RichText::new("Non-Null").strong().color(EMERALD_DARK));
+                        ui.label(RichText::new("Null / Blank").strong().color(EMERALD_DARK));
+                        ui.label(RichText::new("Distinct").strong().color(EMERALD_DARK));
+                        ui.label(RichText::new("Range / Length").strong().color(EMERALD_DARK));
+                        ui.label(RichText::new("PII").strong().color(EMERALD_DARK));
+                        ui.label(RichText::new("Sample Values").strong().color(EMERALD_DARK));
+                        ui.end_row();
+
+                        for p in &ds.profiles {
+                            ui.monospace((p.index + 1).to_string());
+                            let selected = self.new_rule_col_idx == p.index;
+                            let col_lbl = if selected { format!("* {}", p.name) } else { p.name.clone() };
+                            if ui.selectable_label(selected, RichText::new(col_lbl).monospace().strong()).clicked() {
+                                self.new_rule_col_idx = p.index;
+                            }
+                            ui.monospace(format!("{:?}", p.inferred_type));
+                            ui.monospace(p.non_null_count.to_string());
+                            ui.colored_label(
+                                if p.null_count > 0 { RED_TEXT } else { SLATE_MUTED },
+                                RichText::new(p.null_count.to_string()).monospace().strong(),
+                            );
+                            ui.monospace(p.distinct_count.to_string());
+                            let range_txt = match (p.min_numeric, p.max_numeric) {
+                                (Some(lo), Some(hi)) => format!("{lo} .. {hi}"),
+                                _ => format!("{}-{} chars", p.min_length, p.max_length),
+                            };
+                            ui.label(RichText::new(range_txt).small());
+                            if let Some(pii) = &p.pii_suspect {
+                                ui.colored_label(AMBER_TEXT, RichText::new(pii).strong());
+                            } else {
+                                ui.label("-");
+                            }
+                            ui.monospace(p.sample_values.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(RichText::new("Validation Rule Reference Guide — How Each Check Works").strong().color(EMERALD_DARK).size(fs + 0.5));
+            ui.add_space(4.0);
+            egui::ScrollArea::horizontal().id_salt("pk_rule_guide_scroll").show(ui, |ui| {
+                egui::Grid::new("pk_rule_guide_grid").striped(true).spacing([14.0, 7.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Rule Type").strong().color(EMERALD_DARK));
+                    ui.label(RichText::new("What It Does").strong().color(EMERALD_DARK));
+                    ui.label(RichText::new("Applicable Data Types").strong().color(EMERALD_DARK));
+                    ui.label(RichText::new("Sample Inputs / Options").strong().color(EMERALD_DARK));
+                    ui.label(RichText::new("Example").strong().color(EMERALD_DARK));
+                    ui.end_row();
+
+                    for (rtype, desc, types, sample, ex) in [
+                        (
+                            "NotNull",
+                            "Flags empty cells, whitespace-only text, and null tokens (null, N/A, #N/A, NA, None, NaN, nil, undefined).",
+                            "All types (String, Int64, Float64, Decimal, Boolean, Date, Timestamp)",
+                            "No parameters needed (optional Label only).",
+                            "order_id -> fails '', '   ', 'NULL', 'N/A'.",
+                        ),
+                        (
+                            "Regex",
+                            "Checks non-blank cells against a regex pattern. Blank cells pass (pair with NotNull if required).",
+                            "String (emails, phones, UUIDs, codes, text dates)",
+                            "Regex pattern, e.g. ^[^@]+@[^@]+$",
+                            "email -> passes 'a@b.com', fails 'bad-email'.",
+                        ),
+                        (
+                            "MinMax",
+                            "Checks numeric values fall inside [Min, Max]. Strips $, EUR, GBP, commas, and (123) negatives.",
+                            "Int64, Float64, Decimal (or numeric strings)",
+                            "Min: 0, Max: 50000 (leave either blank for one-sided).",
+                            "amount [0, 50000] -> fails -5 and 75000.",
+                        ),
+                        (
+                            "Enum",
+                            "Checks each value belongs to an approved comma-separated list (case-insensitive, trimmed).",
+                            "String, Boolean, status/code columns",
+                            "settled,pending,refunded or USD,EUR,GBP",
+                            "currency -> passes 'USD'/'usd', fails 'XYZ'.",
+                        ),
+                        (
+                            "Length",
+                            "Checks character length falls within [Min Len, Max Len]. Leave either blank for one-sided.",
+                            "String, fixed codes (country, ZIP, SKU, ID)",
+                            "Min len: 2, Max len: 2 (or 5 to 10).",
+                            "country_code [2, 2] -> passes 'US', fails 'USA'.",
+                        ),
+                        (
+                            "Conditional",
+                            "When Primary Column matches a trigger value (blank matches nulls), enforces a check on the THEN column.",
+                            "Any trigger; THEN: NotNull (all), >0/<0 (numeric), Equals (all)",
+                            "WHEN: refunded | THEN: refund_amt | Check: > 0.",
+                            "If status='refunded' then refund_amt > 0.",
+                        ),
+                        (
+                            "Compare",
+                            "Compares Primary Column vs Other Column row-by-row (numeric, ISO date, or case-insensitive text).",
+                            "Int64, Float64, Decimal, Date, Timestamp, String",
+                            "Operator: >=, <=, >, <, ==, != + Other Column.",
+                            "ship_date >= order_date or net <= gross.",
+                        ),
+                    ] {
+                        ui.label(RichText::new(rtype).strong().color(SLATE_TEXT));
+                        ui.label(desc);
+                        ui.label(types);
+                        ui.monospace(sample);
+                        ui.monospace(ex);
+                        ui.end_row();
+                    }
+                });
+            });
         });
 
         if dirty {
@@ -2314,14 +2903,20 @@ impl CleanQueryApp {
                 }
             });
 
-            if let Some(rule) = self.cast_rules.get_mut(self.selected_cast_col_idx) {
-                ui.add_space(14.0);
-                ui.separator();
-                ui.label(
-                    RichText::new(format!("Options for {} ({:?} -> {:?})", rule.column, rule.source_type, rule.target_type))
-                        .strong()
-                        .color(EMERALD_DARK),
-                );
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(8.0);
+            let sel_col_idx = self.selected_cast_col_idx;
+            let ds_opt = self.dataset.clone();
+            let mut next_selected_idx: Option<usize> = None;
+            ui.columns(2, |cols| {
+                let ui = &mut cols[0];
+                if let Some(rule) = self.cast_rules.get_mut(sel_col_idx) {
+                    ui.label(
+                        RichText::new(format!("Options for {} ({:?} -> {:?})", rule.column, rule.source_type, rule.target_type))
+                            .strong()
+                            .color(EMERALD_DARK),
+                    );
                 ui.add_space(4.0);
                 egui::Frame::none()
                     .fill(EMERALD_SOFT)
@@ -2546,24 +3141,107 @@ impl CleanQueryApp {
                     }
                 }
 
-                if let Some(ds) = &self.dataset {
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("Live Preview (first 6 rows)").strong());
-                    for (ri, row) in ds.rows.iter().take(6).enumerate() {
-                        let raw = row.get(self.selected_cast_col_idx).map(|s| s.as_str()).unwrap_or("");
-                        let out = apply_cast_to_cell(raw, rule);
-                        let tag = if out.blank_filled {
-                            " (blank filled)"
-                        } else if out.lossy {
-                            " (lossy)"
-                        } else if !out.ok {
-                            " (failed)"
-                        } else {
-                            ""
-                        };
-                        ui.monospace(format!("Row {}: '{}' -> '{}'{}", ri + 2, raw, out.value, tag));
+                    if let Some(ds) = &ds_opt {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Live Preview (first 6 rows)").strong());
+                        for (ri, row) in ds.rows.iter().take(6).enumerate() {
+                            let raw = row.get(sel_col_idx).map(|s| s.as_str()).unwrap_or("");
+                            let out = apply_cast_to_cell(raw, rule);
+                            let tag = if out.blank_filled {
+                                " (blank filled)"
+                            } else if out.lossy {
+                                " (lossy)"
+                            } else if !out.ok {
+                                " (failed)"
+                            } else {
+                                ""
+                            };
+                            ui.monospace(format!("Row {}: '{}' -> '{}'{}", ri + 2, raw, out.value, tag));
+                        }
                     }
                 }
+
+                let ui = &mut cols[1];
+                if let Some(ds) = &ds_opt {
+                    egui::Frame::none()
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(1.5, EMERALD_ACCENT))
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(egui::Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Column Profile — {}", ds.file_name))
+                                        .strong()
+                                        .color(EMERALD_DARK),
+                                );
+                                ui.monospace(
+                                    RichText::new(format!("{} rows · {} cols", ds.total_rows, ds.profiles.len()))
+                                        .color(SLATE_MUTED)
+                                        .small(),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            egui::ScrollArea::both()
+                                .id_salt("cast_col_profile_scroll")
+                                .max_height(320.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    egui::Grid::new("cast_col_profile_grid")
+                                        .striped(true)
+                                        .spacing([12.0, 5.0])
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new("#").strong().color(EMERALD_DARK));
+                                            ui.label(RichText::new("Column").strong().color(EMERALD_DARK));
+                                            ui.label(RichText::new("Type").strong().color(EMERALD_DARK));
+                                            ui.label(RichText::new("Non-Null").strong().color(EMERALD_DARK));
+                                            ui.label(RichText::new("Null").strong().color(EMERALD_DARK));
+                                            ui.label(RichText::new("Distinct").strong().color(EMERALD_DARK));
+                                            ui.label(RichText::new("Range / Len").strong().color(EMERALD_DARK));
+                                            ui.label(RichText::new("PII").strong().color(EMERALD_DARK));
+                                            ui.label(RichText::new("Samples").strong().color(EMERALD_DARK));
+                                            ui.end_row();
+
+                                            for p in &ds.profiles {
+                                                let is_sel = sel_col_idx == p.index;
+                                                ui.monospace((p.index + 1).to_string());
+                                                let lbl = if is_sel { format!("* {}", p.name) } else { p.name.clone() };
+                                                if ui.selectable_label(is_sel, RichText::new(lbl).monospace().strong()).clicked() {
+                                                    next_selected_idx = Some(p.index);
+                                                    audit_msgs.push(format!(
+                                                        "Selected column '{}' from Column Profile table{tpl_tag}",
+                                                        p.name
+                                                    ));
+                                                }
+                                                ui.monospace(format!("{:?}", p.inferred_type));
+                                                ui.monospace(p.non_null_count.to_string());
+                                                ui.colored_label(
+                                                    if p.null_count > 0 { RED_TEXT } else { SLATE_MUTED },
+                                                    RichText::new(p.null_count.to_string()).monospace().strong(),
+                                                );
+                                                ui.monospace(p.distinct_count.to_string());
+                                                let range_txt = match (p.min_numeric, p.max_numeric) {
+                                                    (Some(lo), Some(hi)) => format!("{lo}..{hi}"),
+                                                    _ => format!("{}-{}ch", p.min_length, p.max_length),
+                                                };
+                                                ui.label(RichText::new(range_txt).small());
+                                                if let Some(pii) = &p.pii_suspect {
+                                                    ui.colored_label(AMBER_TEXT, RichText::new(pii).strong());
+                                                } else {
+                                                    ui.label("-");
+                                                }
+                                                ui.monospace(p.sample_values.iter().take(2).cloned().collect::<Vec<_>>().join(", "));
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                            ui.add_space(2.0);
+                            ui.label(RichText::new("Click any column row above to edit its casting options.").color(SLATE_MUTED).small());
+                        });
+                }
+            });
+            if let Some(idx) = next_selected_idx {
+                self.selected_cast_col_idx = idx;
             }
         });
 
@@ -2666,6 +3344,7 @@ impl CleanQueryApp {
                     .find(|(id, _)| *id == self.export_format.as_str())
                     .map(|(_, lbl)| *lbl)
                     .unwrap_or("CSV (.csv)");
+                let prev_fmt = self.export_format.clone();
                 egui::ComboBox::from_id_salt("export_format_combo")
                     .width(340.0)
                     .selected_text(current_label)
@@ -2674,6 +3353,12 @@ impl CleanQueryApp {
                             ui.selectable_value(&mut self.export_format, (*id).to_string(), *lbl);
                         }
                     });
+                if self.export_format != prev_fmt {
+                    FormAudit::new(self.audit_sink.clone(), "ExportEngine").action(format!(
+                        "Export format changed: {} -> {}.",
+                        prev_fmt, self.export_format
+                    ));
+                }
             });
             if self.export_format == "xlsx" {
                 ui.label(
@@ -2688,6 +3373,10 @@ impl CleanQueryApp {
                 if ui.add(secondary_button("Browse...", scale)).clicked() {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                         self.export_out_dir = dir.display().to_string();
+                        FormAudit::new(self.audit_sink.clone(), "ExportEngine").action(format!(
+                            "Selected export output directory: '{}'.",
+                            self.export_out_dir
+                        ));
                     }
                 }
             });
@@ -2804,19 +3493,28 @@ impl CleanQueryApp {
     fn render_audit_body(&mut self, ui: &mut egui::Ui) {
         let scale = self.config.ui_button_scale;
         ui.horizontal_wrapped(|ui| {
+            let prev_af = self.audit_filter;
             ui.selectable_value(&mut self.audit_filter, AuditFilter::All, "ALL");
             ui.selectable_value(&mut self.audit_filter, AuditFilter::Action, "ACTION");
             ui.selectable_value(&mut self.audit_filter, AuditFilter::Info, "INFO");
             ui.selectable_value(&mut self.audit_filter, AuditFilter::Warn, "WARN");
             ui.selectable_value(&mut self.audit_filter, AuditFilter::Error, "ERROR");
             ui.selectable_value(&mut self.audit_filter, AuditFilter::Critical, "CRITICAL");
+            if self.audit_filter != prev_af {
+                FormAudit::new(self.audit_sink.clone(), "AuditViewer").action(format!(
+                    "Severity filter changed: {:?} -> {:?}.",
+                    prev_af, self.audit_filter
+                ));
+            }
             ui.add(egui::TextEdit::singleline(&mut self.audit_search).desired_width(250.0).hint_text("Search messages, files, paths..."));
             if ui.add(primary_button("Verify Chain", scale)).clicked() {
-                match verify_ndjson_chain(self.audit_sink.log_path()) {
-                    Ok((cnt, true, _)) => self.audit_verify_msg = Some(format!("Verified {cnt} chained events (OK).")),
-                    Ok((_, false, d)) => self.audit_verify_msg = Some(format!("CHAIN BREAK: {}", d.unwrap_or_default())),
-                    Err(e) => self.audit_verify_msg = Some(format!("Verify note: {e}")),
-                }
+                let msg = match verify_ndjson_chain(self.audit_sink.log_path()) {
+                    Ok((cnt, true, _)) => format!("Verified {cnt} chained events (OK)."),
+                    Ok((_, false, d)) => format!("CHAIN BREAK: {}", d.unwrap_or_default()),
+                    Err(e) => format!("Verify note: {e}"),
+                };
+                FormAudit::new(self.audit_sink.clone(), "AuditViewer").action(format!("Chain verification: {msg}"));
+                self.audit_verify_msg = Some(msg);
             }
         });
         if let Some(msg) = &self.audit_verify_msg {
@@ -2901,14 +3599,17 @@ impl CleanQueryApp {
                         if ui.add(secondary_button("Normal (14pt / 1.0x)", scale)).clicked() {
                             self.config_draft.ui_font_size = 14.0;
                             self.config_draft.ui_button_scale = 1.0;
+                            FormAudit::new(self.audit_sink.clone(), "EngineConfig").action("Selected display preset: Normal (14pt / 1.0x).");
                         }
                         if ui.add(secondary_button("Large (16pt / 1.25x)", scale)).clicked() {
                             self.config_draft.ui_font_size = 16.0;
                             self.config_draft.ui_button_scale = 1.25;
+                            FormAudit::new(self.audit_sink.clone(), "EngineConfig").action("Selected display preset: Large (16pt / 1.25x).");
                         }
                         if ui.add(secondary_button("Extra Large (20pt / 1.5x)", scale)).clicked() {
                             self.config_draft.ui_font_size = 20.0;
                             self.config_draft.ui_button_scale = 1.5;
+                            FormAudit::new(self.audit_sink.clone(), "EngineConfig").action("Selected display preset: Extra Large (20pt / 1.5x).");
                         }
                     });
                     ui.add_space(6.0);
@@ -2981,10 +3682,31 @@ impl CleanQueryApp {
             if ui.add(primary_button("Save & Apply Config", scale)).clicked() {
                 let issues = self.config_draft.validate();
                 if let Some(first) = issues.first() {
-                    self.config_notice = Some(format!("Invalid config ({}): {}", first.field, first.message));
+                    let msg = format!("Invalid config ({}): {}", first.field, first.message);
+                    FormAudit::new(self.audit_sink.clone(), "EngineConfig").warn(ErrorCode::CfgOutOfBounds, format!("Config save blocked — {msg}"));
+                    self.config_notice = Some(msg);
                 } else {
                     match self.config_draft.save_toml(&self.config_path) {
                         Ok(_) => {
+                            let old = &self.config;
+                            let new = &self.config_draft;
+                            let mut diffs: Vec<String> = Vec::new();
+                            if (old.ui_font_size - new.ui_font_size).abs() > 0.01 { diffs.push(format!("ui_font_size: {:.0} -> {:.0}", old.ui_font_size, new.ui_font_size)); }
+                            if (old.ui_button_scale - new.ui_button_scale).abs() > 0.001 { diffs.push(format!("ui_button_scale: {:.2} -> {:.2}", old.ui_button_scale, new.ui_button_scale)); }
+                            if old.max_ram_mb != new.max_ram_mb { diffs.push(format!("max_ram_mb: {} -> {}", old.max_ram_mb, new.max_ram_mb)); }
+                            if old.max_file_size_mb != new.max_file_size_mb { diffs.push(format!("max_file_size_mb: {} -> {}", old.max_file_size_mb, new.max_file_size_mb)); }
+                            if old.worker_threads != new.worker_threads { diffs.push(format!("worker_threads: {} -> {}", old.worker_threads, new.worker_threads)); }
+                            if old.yield_ms != new.yield_ms { diffs.push(format!("yield_ms: {} -> {}", old.yield_ms, new.yield_ms)); }
+                            if old.templates_dir != new.templates_dir { diffs.push(format!("templates_dir: '{}' -> '{}'", old.templates_dir, new.templates_dir)); }
+                            if old.audit_dir != new.audit_dir { diffs.push(format!("audit_dir: '{}' -> '{}'", old.audit_dir, new.audit_dir)); }
+                            if old.spill_dir != new.spill_dir { diffs.push(format!("spill_dir: '{}' -> '{}'", old.spill_dir, new.spill_dir)); }
+                            if old.quarantine_dir != new.quarantine_dir { diffs.push(format!("quarantine_dir: '{}' -> '{}'", old.quarantine_dir, new.quarantine_dir)); }
+                            if old.audit_format != new.audit_format { diffs.push(format!("audit_format: {:?} -> {:?}", old.audit_format, new.audit_format)); }
+                            if old.audit_mask_pii != new.audit_mask_pii { diffs.push(format!("audit_mask_pii: {} -> {}", old.audit_mask_pii, new.audit_mask_pii)); }
+                            if old.strict_mode != new.strict_mode { diffs.push(format!("strict_mode: {} -> {}", old.strict_mode, new.strict_mode)); }
+                            if old.read_only_source != new.read_only_source { diffs.push(format!("read_only_source: {} -> {}", old.read_only_source, new.read_only_source)); }
+                            if old.export_checksum_sidecar != new.export_checksum_sidecar { diffs.push(format!("export_checksum_sidecar: {} -> {}", old.export_checksum_sidecar, new.export_checksum_sidecar)); }
+
                             self.config = self.config_draft.clone();
                             self.templates = load_all_templates(Path::new(self.config.templates_dir.trim()));
                             apply_cleanquery_theme(ctx, self.config.ui_font_size, self.config.ui_button_scale);
@@ -2992,12 +3714,17 @@ impl CleanQueryApp {
                                 "Saved cleanquery-filescrub.toml & applied ({:.0}pt font, {:.2}x button scale, templates: {}).",
                                 self.config.ui_font_size, self.config.ui_button_scale, self.config.templates_dir
                             ));
-                            FormAudit::new(self.audit_sink.clone(), "EngineConfig").action(format!(
-                                "Updated config: RAM {} MB, font {:.0}pt, buttons {:.2}x.",
-                                self.config.max_ram_mb, self.config.ui_font_size, self.config.ui_button_scale
-                            ));
+                            FormAudit::new(self.audit_sink.clone(), "EngineConfig").action(if diffs.is_empty() {
+                                "Saved cleanquery-filescrub.toml (no field changes).".to_string()
+                            } else {
+                                format!("Saved & applied config changes: {}", diffs.join(" | "))
+                            });
                         }
-                        Err(e) => self.config_notice = Some(format!("Failed to save config: {e}")),
+                        Err(e) => {
+                            let msg = format!("Failed to save config: {e}");
+                            FormAudit::new(self.audit_sink.clone(), "EngineConfig").error(ErrorCode::CfgInvalidFile, msg.as_str());
+                            self.config_notice = Some(msg);
+                        }
                     }
                 }
             }

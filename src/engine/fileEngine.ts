@@ -1202,8 +1202,8 @@ export function runPkCheck(session: FileSession, selectedColumns: string[]): PkC
   let nullKeyRows = 0;
 
   session.rows.forEach((row, idx) => {
-    const parts = indices.map((i) => (row[i] ?? '').trim());
-    if (parts.some((p) => p === '')) {
+    const parts = indices.map((i) => normalizeCellText(row[i] ?? ''));
+    if (parts.some((p) => isNullLike(p))) {
       nullKeyRows++;
     }
     const composite = parts.join(' | ');
@@ -1234,14 +1234,95 @@ export function runPkCheck(session: FileSession, selectedColumns: string[]): PkC
   };
 }
 
+const NULL_TOKENS = new Set(['', 'null', 'n/a', '#n/a', 'na', 'none', 'nan', 'nil', 'undefined']);
+
+export function normalizeCellText(raw: string): string {
+  return (raw ?? '').replace(/[\u00A0\u200B\uFEFF]/g, ' ').trim();
+}
+
+export function isNullLike(raw: string): boolean {
+  const cleaned = normalizeCellText(raw);
+  return NULL_TOKENS.has(cleaned.toLowerCase());
+}
+
+/**
+ * Normalizes a per-row rejection reason into a stable group bucket key so
+ * Audit Logs show grouped root causes with exact counts and sample rows.
+ */
+export function summarizeRejectionsByReason(
+  rejectedRows: Array<{ rowNum: number; reason: string }>
+): Array<{ group: string; count: number; sampleRows: number[]; sampleDetails: string[] }> {
+  const buckets = new Map<string, { count: number; sampleRows: number[]; sampleDetails: string[] }>();
+
+  const toGroupKey = (rawReason: string): string => {
+    const r = rawReason.trim();
+    if (/^Duplicate PK kept first\s*\(/i.test(r)) return 'Duplicate PK (kept first occurrence)';
+    if (/^Duplicate PK kept last\s*\(/i.test(r)) return 'Duplicate PK (kept last occurrence)';
+    if (/^Duplicate PK\s*\(/i.test(r)) return 'Duplicate PK (quarantined all copies)';
+    // Strip quoted sample values like ("abc") or 'abc' so identical failure reasons group cleanly
+    return r
+      .replace(/\s*\("[^"]*"\)/g, '')
+      .replace(/\s*'[^']*'/g, '')
+      .replace(/\s+"[^"]*"/g, '')
+      .trim() || 'Unspecified rejection';
+  };
+
+  for (const item of rejectedRows) {
+    const key = toGroupKey(item.reason);
+    const existing = buckets.get(key);
+    if (existing) {
+      existing.count++;
+      if (existing.sampleRows.length < 5) existing.sampleRows.push(item.rowNum);
+      if (existing.sampleDetails.length < 3 && !existing.sampleDetails.includes(item.reason)) {
+        existing.sampleDetails.push(item.reason);
+      }
+    } else {
+      buckets.set(key, {
+        count: 1,
+        sampleRows: [item.rowNum],
+        sampleDetails: [item.reason],
+      });
+    }
+  }
+
+  return Array.from(buckets.entries())
+    .map(([group, data]) => ({ group, ...data }))
+    .sort((a, b) => b.count - a.count);
+}
+
+export function formatRejectionBreakdown(
+  rejectedRows: Array<{ rowNum: number; reason: string }>
+): string {
+  const groups = summarizeRejectionsByReason(rejectedRows);
+  if (groups.length === 0) return 'none';
+  return groups
+    .map((g) => {
+      const sampleTxt = g.sampleRows.length > 0 ? ` [rows: ${g.sampleRows.join(', ')}]` : '';
+      return `${g.group}: ${g.count.toLocaleString()} row(s)${sampleTxt}`;
+    })
+    .join(' | ');
+}
+
 export function runCustomRules(
   session: FileSession,
   rules: CustomValidationRule[],
   lookupTables: LookupTable[] = []
 ): RuleCheckResult[] {
   const lookupMap = new Map(
-    lookupTables.map((t) => [t.id, new Set(t.values.map((v) => v.trim().toLowerCase()))])
+    lookupTables.map((t) => [t.id, new Set(t.values.map((v) => normalizeCellText(v).toLowerCase()))])
   );
+
+  const parseNumeric = (s: string): number => {
+    const trimmed = normalizeCellText(s);
+    if (trimmed === '') return NaN;
+    const neg = trimmed.startsWith('(') && trimmed.endsWith(')');
+    const cleaned = trimmed.replace(/[$€£¥,()\s]/g, '');
+    if (cleaned === '') return NaN;
+    const n = Number(cleaned);
+    return Number.isNaN(n) ? NaN : neg ? -Math.abs(n) : n;
+  };
+
+  const isIsoDateLike = (s: string): boolean => /^\d{4}-\d{2}-\d{2}/.test(s);
 
   return rules
     .filter((r) => r.enabled)
@@ -1258,12 +1339,28 @@ export function runCustomRules(
           column: rule.column,
           passed: 0,
           failed: session.rows.length,
-          sampleFailures: [{ rowNum: 0, value: '', reason: `Column "${rule.column}" not found in active file.` }],
+          sampleFailures: [
+            {
+              rowNum: 0,
+              value: '',
+              reason: `Column "${rule.column}" not found in active file (available: ${session.headers.slice(0, 6).join(', ')}).`,
+            },
+          ],
         };
       }
 
       let compiledRegex: RegExp | null = null;
       if (rule.type === 'regex') {
+        if (!rule.paramA || !rule.paramA.trim()) {
+          return {
+            ruleId: rule.id,
+            label: rule.label,
+            column: rule.column,
+            passed: 0,
+            failed: session.rows.length,
+            sampleFailures: [{ rowNum: 0, value: '', reason: 'Regex pattern is empty — pick a preset or enter a pattern.' }],
+          };
+        }
         try {
           compiledRegex = new RegExp(rule.paramA);
         } catch {
@@ -1283,90 +1380,139 @@ export function runCustomRules(
           ? new Set(
               rule.paramA
                 .split(',')
-                .map((x) => x.trim().toLowerCase())
+                .map((x) => normalizeCellText(x).toLowerCase())
                 .filter(Boolean)
             )
           : null;
 
-      const thenColIdx = rule.type === 'conditional' && rule.paramB ? session.headers.indexOf(rule.paramB) : -1;
-      const compareColIdx = rule.type === 'compare' && rule.paramB ? session.headers.indexOf(rule.paramB) : -1;
-      const lookupSet = rule.type === 'lookup' ? lookupMap.get(rule.paramA) : undefined;
+      if (rule.type === 'enum' && (!enumSet || enumSet.size === 0)) {
+        return {
+          ruleId: rule.id,
+          label: rule.label,
+          column: rule.column,
+          passed: 0,
+          failed: session.rows.length,
+          sampleFailures: [{ rowNum: 0, value: '', reason: 'Allowed enum list is empty — enter comma-separated values.' }],
+        };
+      }
 
-      const parseNumeric = (s: string): number => {
-        const cleaned = s.trim().replace(/[$,()\s]/g, '');
-        if (cleaned === '') return NaN;
-        const neg = s.trim().startsWith('(') && s.trim().endsWith(')');
-        const n = Number(cleaned);
-        return Number.isNaN(n) ? NaN : neg ? -Math.abs(n) : n;
-      };
+      const thenColIdx = rule.type === 'conditional' && rule.paramB ? session.headers.indexOf(rule.paramB) : -1;
+      if (rule.type === 'conditional' && (!rule.paramB || thenColIdx < 0)) {
+        return {
+          ruleId: rule.id,
+          label: rule.label,
+          column: rule.column,
+          passed: 0,
+          failed: session.rows.length,
+          sampleFailures: [{ rowNum: 0, value: rule.paramB ?? '', reason: `Target THEN column "${rule.paramB || '(blank)'}" not found in active file.` }],
+        };
+      }
+
+      const compareColIdx = rule.type === 'compare' && rule.paramB ? session.headers.indexOf(rule.paramB) : -1;
+      if (rule.type === 'compare' && (!rule.paramB || compareColIdx < 0)) {
+        return {
+          ruleId: rule.id,
+          label: rule.label,
+          column: rule.column,
+          passed: 0,
+          failed: session.rows.length,
+          sampleFailures: [{ rowNum: 0, value: rule.paramB ?? '', reason: `Comparison column "${rule.paramB || '(blank)'}" not found in active file.` }],
+        };
+      }
+
+      const lookupSet = rule.type === 'lookup' ? lookupMap.get(rule.paramA) : undefined;
 
       session.rows.forEach((row, idx) => {
         const raw = row[colIdx] ?? '';
-        const val = raw.trim();
+        const val = normalizeCellText(raw);
         let ok = true;
         let reason = '';
 
         if (rule.type === 'not_null') {
-          ok = val !== '' && val.toLowerCase() !== 'null' && val.toLowerCase() !== 'n/a';
-          reason = 'Empty or null value';
+          ok = !isNullLike(raw);
+          reason = val === '' ? 'Blank / empty value' : `Null-like placeholder value ("${val}")`;
         } else if (rule.type === 'regex' && compiledRegex) {
-          ok = val === '' || compiledRegex.test(val);
+          ok = isNullLike(raw) || compiledRegex.test(val);
           reason = `Did not match /${rule.paramA}/`;
         } else if (rule.type === 'min_max') {
           const num = parseNumeric(val);
-          const min = rule.paramA !== '' ? Number(rule.paramA) : -Infinity;
-          const max = rule.paramB && rule.paramB !== '' ? Number(rule.paramB) : Infinity;
-          ok = val !== '' && !Number.isNaN(num) && num >= min && num <= max;
-          reason = `Outside range [${rule.paramA || '-∞'}, ${rule.paramB || '∞'}]`;
+          const hasMin = rule.paramA !== undefined && rule.paramA.trim() !== '';
+          const hasMax = rule.paramB !== undefined && rule.paramB.trim() !== '';
+          const min = hasMin ? Number(rule.paramA) : -Infinity;
+          const max = hasMax ? Number(rule.paramB) : Infinity;
+          if (isNullLike(raw)) {
+            ok = false;
+            reason = `Blank/null value outside numeric range [${hasMin ? rule.paramA : '-∞'}, ${hasMax ? rule.paramB : '∞'}]`;
+          } else if (Number.isNaN(num)) {
+            ok = false;
+            reason = `Not a valid number ("${val}")`;
+          } else {
+            ok = num >= min && num <= max;
+            reason = `Value ${num} outside range [${hasMin ? min : '-∞'}, ${hasMax ? max : '∞'}]`;
+          }
         } else if (rule.type === 'enum' && enumSet) {
           ok = enumSet.has(val.toLowerCase());
-          reason = `Not in allowed set (${rule.paramA})`;
+          reason = `"${val || '(empty)'}" not in allowed set (${rule.paramA})`;
         } else if (rule.type === 'length') {
-          const min = rule.paramA !== '' ? Number(rule.paramA) : 0;
-          const max = rule.paramB && rule.paramB !== '' ? Number(rule.paramB) : Infinity;
-          ok = val.length >= min && val.length <= max;
-          reason = `Length ${val.length} outside [${min}, ${max === Infinity ? '∞' : max}]`;
+          const charLen = Array.from(val).length;
+          const hasMin = rule.paramA !== undefined && rule.paramA.trim() !== '';
+          const hasMax = rule.paramB !== undefined && rule.paramB.trim() !== '';
+          const min = hasMin ? Number(rule.paramA) : 0;
+          const max = hasMax ? Number(rule.paramB) : Infinity;
+          ok = charLen >= min && charLen <= max;
+          reason = `Length ${charLen} outside [${min}, ${max === Infinity ? '∞' : max}]`;
         } else if (rule.type === 'conditional') {
-          // WHEN column == paramA THEN paramB(col) satisfies paramC (not_null | gt0 | lt0 | eq)
-          if (val.toLowerCase() === rule.paramA.trim().toLowerCase()) {
-            const targetVal = thenColIdx >= 0 ? (row[thenColIdx] ?? '').trim() : '';
+          // WHEN column matches paramA THEN paramB satisfies paramC (not_null | gt0 | lt0 | eq)
+          const condTrigger = normalizeCellText(rule.paramA);
+          const triggered =
+            condTrigger === ''
+              ? isNullLike(raw)
+              : val.toLowerCase() === condTrigger.toLowerCase();
+          if (triggered) {
+            const targetRaw = row[thenColIdx] ?? '';
+            const targetVal = normalizeCellText(targetRaw);
             const op = rule.paramC || 'not_null';
             if (op === 'not_null') {
-              ok = targetVal !== '' && targetVal.toLowerCase() !== 'null' && targetVal.toLowerCase() !== 'n/a';
-              reason = `When ${rule.column}="${rule.paramA}", ${rule.paramB} must not be null`;
+              ok = !isNullLike(targetRaw);
+              reason = `When ${rule.column}="${condTrigger || '(empty)'}", ${rule.paramB} must not be null (found "${targetVal || '(empty)'}")`;
             } else if (op === 'gt0') {
               const n = parseNumeric(targetVal);
               ok = !Number.isNaN(n) && n > 0;
-              reason = `When ${rule.column}="${rule.paramA}", ${rule.paramB} must be > 0`;
+              reason = `When ${rule.column}="${condTrigger || '(empty)'}", ${rule.paramB} must be > 0 (found "${targetVal || '(empty)'}")`;
             } else if (op === 'lt0') {
               const n = parseNumeric(targetVal);
               ok = !Number.isNaN(n) && n < 0;
-              reason = `When ${rule.column}="${rule.paramA}", ${rule.paramB} must be < 0`;
+              reason = `When ${rule.column}="${condTrigger || '(empty)'}", ${rule.paramB} must be < 0 (found "${targetVal || '(empty)'}")`;
             } else if (op === 'eq') {
-              ok = targetVal.toLowerCase() === (rule.paramD ?? '').trim().toLowerCase();
-              reason = `When ${rule.column}="${rule.paramA}", ${rule.paramB} must equal "${rule.paramD ?? ''}"`;
+              const expected = normalizeCellText(rule.paramD ?? '');
+              ok = targetVal.toLowerCase() === expected.toLowerCase();
+              reason = `When ${rule.column}="${condTrigger || '(empty)'}", ${rule.paramB} must equal "${expected}" (found "${targetVal || '(empty)'}")`;
             }
           }
         } else if (rule.type === 'compare') {
           // Cross-column comparison: column (op: paramA) paramB
-          const rhs = compareColIdx >= 0 ? (row[compareColIdx] ?? '').trim() : '';
+          const rhsRaw = row[compareColIdx] ?? '';
+          const rhs = normalizeCellText(rhsRaw);
           const op = rule.paramA || '>=';
           const nA = parseNumeric(val);
           const nB = parseNumeric(rhs);
           const useNum = !Number.isNaN(nA) && !Number.isNaN(nB);
-          if (op === '>=') ok = useNum ? nA >= nB : val >= rhs;
-          else if (op === '<=') ok = useNum ? nA <= nB : val <= rhs;
-          else if (op === '>') ok = useNum ? nA > nB : val > rhs;
-          else if (op === '<') ok = useNum ? nA < nB : val < rhs;
-          else if (op === '==') ok = useNum ? nA === nB : val.toLowerCase() === rhs.toLowerCase();
-          else if (op === '!=') ok = useNum ? nA !== nB : val.toLowerCase() !== rhs.toLowerCase();
+          const useDate = !useNum && isIsoDateLike(val) && isIsoDateLike(rhs);
+          const lhsCmp = useDate ? val.slice(0, 10) : val.toLowerCase();
+          const rhsCmp = useDate ? rhs.slice(0, 10) : rhs.toLowerCase();
+          if (op === '>=') ok = useNum ? nA >= nB : lhsCmp >= rhsCmp;
+          else if (op === '<=') ok = useNum ? nA <= nB : lhsCmp <= rhsCmp;
+          else if (op === '>') ok = useNum ? nA > nB : lhsCmp > rhsCmp;
+          else if (op === '<') ok = useNum ? nA < nB : lhsCmp < rhsCmp;
+          else if (op === '==') ok = useNum ? nA === nB : lhsCmp === rhsCmp;
+          else if (op === '!=') ok = useNum ? nA !== nB : lhsCmp !== rhsCmp;
           reason = `Failed ${rule.column} (${val || '∅'}) ${op} ${rule.paramB} (${rhs || '∅'})`;
         } else if (rule.type === 'lookup') {
           if (!lookupSet) {
             ok = false;
             reason = 'Referenced lookup table not loaded';
           } else {
-            ok = val !== '' && lookupSet.has(val.toLowerCase());
+            ok = !isNullLike(raw) && lookupSet.has(val.toLowerCase());
             reason = `"${val || '∅'}" not found in lookup table`;
           }
         }
@@ -1375,7 +1521,7 @@ export function runCustomRules(
         else {
           failed++;
           if (sampleFailures.length < 8) {
-            sampleFailures.push({ rowNum: idx + 2, value: raw || '(empty)', reason });
+            sampleFailures.push({ rowNum: idx + 2, value: raw === '' ? '(empty)' : raw, reason });
           }
         }
       });

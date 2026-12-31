@@ -40,10 +40,13 @@ export const AuditLogForm: React.FC<AuditLogFormProps> = ({ events, config }) =>
       });
   }, [events, sevFilter, producerFilter, search]);
 
+  const viewerAudit = useMemo(() => audit.forForm('AuditLogViewer'), []);
+
   const handleDownload = (fmt: 'readable' | 'ndjson') => {
     const content = fmt === 'readable' ? audit.exportAsReadableLog() : audit.exportAsNdjson();
     const ext = fmt === 'readable' ? 'log' : 'ndjson';
     downloadTextFile(`cleanquery_filescrub_audit.${ext}`, content, fmt === 'readable' ? 'text/plain;charset=utf-8' : 'application/x-ndjson');
+    viewerAudit.action(`Exported audit log as cleanquery_filescrub_audit.${ext} (${events.length} event(s)).`);
   };
 
   return (
@@ -82,7 +85,12 @@ export const AuditLogForm: React.FC<AuditLogFormProps> = ({ events, config }) =>
             <button
               key={s}
               type="button"
-              onClick={() => setSevFilter(s)}
+              onClick={() => {
+                if (sevFilter !== s) {
+                  viewerAudit.action(`Changed Audit severity filter: "${sevFilter}" → "${s}".`);
+                  setSevFilter(s);
+                }
+              }}
               className={`px-2 py-1 text-[11px] font-medium rounded whitespace-nowrap transition-colors ${
                 sevFilter === s ? 'bg-white text-[#047857] font-semibold shadow-sm' : 'text-slate-600 hover:text-[#065f46]'
               }`}
@@ -94,7 +102,10 @@ export const AuditLogForm: React.FC<AuditLogFormProps> = ({ events, config }) =>
 
         <select
           value={producerFilter}
-          onChange={(e) => setProducerFilter(e.target.value)}
+          onChange={(e) => {
+            viewerAudit.action(`Changed Audit producer filter: "${producerFilter}" → "${e.target.value}".`);
+            setProducerFilter(e.target.value);
+          }}
           className="px-2 py-1 text-[12px] border border-slate-300 rounded bg-white font-mono"
         >
           {producers.map((p) => (

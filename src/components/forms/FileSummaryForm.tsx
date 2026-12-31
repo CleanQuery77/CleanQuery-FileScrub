@@ -2,6 +2,9 @@ import React, { useState } from 'react';
 import { FileSession } from '../../types';
 import { formatBytes } from '../../engine/config';
 import { tokenizeCellValue } from '../../engine/governance';
+import { audit } from '../../engine/audit';
+
+const formAudit = audit.forForm('FileSummary');
 
 interface FileSummaryFormProps {
   session: FileSession | null;
@@ -74,7 +77,12 @@ export const FileSummaryForm: React.FC<FileSummaryFormProps> = ({ session }) => 
             <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-md">
               <button
                 type="button"
-                onClick={() => setTab('columns')}
+                onClick={() => {
+                  if (tab !== 'columns') {
+                    formAudit.action('Switched File Summary tab: "preview" → "columns".');
+                    setTab('columns');
+                  }
+                }}
                 className={`px-3 py-1 text-[12px] font-medium rounded transition-colors ${
                   tab === 'columns' ? 'bg-white text-[#047857] font-semibold shadow-sm' : 'text-slate-600 hover:text-[#065f46]'
                 }`}
@@ -83,7 +91,12 @@ export const FileSummaryForm: React.FC<FileSummaryFormProps> = ({ session }) => 
               </button>
               <button
                 type="button"
-                onClick={() => setTab('preview')}
+                onClick={() => {
+                  if (tab !== 'preview') {
+                    formAudit.action('Switched File Summary tab: "columns" → "preview".');
+                    setTab('preview');
+                  }
+                }}
                 className={`px-3 py-1 text-[12px] font-medium rounded transition-colors ${
                   tab === 'preview' ? 'bg-white text-[#047857] font-semibold shadow-sm' : 'text-slate-600 hover:text-[#065f46]'
                 }`}
@@ -104,7 +117,10 @@ export const FileSummaryForm: React.FC<FileSummaryFormProps> = ({ session }) => 
                 <input
                   type="checkbox"
                   checked={maskPii}
-                  onChange={(e) => setMaskPii(e.target.checked)}
+                  onChange={(e) => {
+                    setMaskPii(e.target.checked);
+                    formAudit.action(`Toggled PII masking in raw preview: ${String(maskPii)} → ${String(e.target.checked)}.`);
+                  }}
                   className="rounded border-slate-300 accent-[#047857]"
                 />
                 <span>Mask detected PII in preview</span>

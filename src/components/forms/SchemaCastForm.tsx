@@ -812,6 +812,72 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
                 ))}
               </div>
             </div>
+
+            {/* Active File Column Profile Table (boxed on right-hand side) */}
+            <div className="border-2 border-[#10B981]/50 rounded-md bg-white overflow-hidden shadow-xs">
+              <div className="px-3 py-2 bg-emerald-50/80 border-b border-emerald-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[12px] font-semibold text-[#065f46]">
+                  Column Profile — {session.fileName}
+                </div>
+                <span className="text-[11px] font-mono text-slate-600">
+                  {session.totalRows.toLocaleString()} rows · {session.profiles.length} cols
+                </span>
+              </div>
+              <div className="max-h-72 overflow-auto">
+                <table className="w-full text-left text-[11.5px] border-collapse">
+                  <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-600 text-[10.5px]">
+                    <tr>
+                      <th className="py-1.5 px-2 font-semibold">#</th>
+                      <th className="py-1.5 px-2 font-semibold">Column</th>
+                      <th className="py-1.5 px-2 font-semibold">Type</th>
+                      <th className="py-1.5 px-2 font-semibold text-right">Non-Null</th>
+                      <th className="py-1.5 px-2 font-semibold text-right">Null</th>
+                      <th className="py-1.5 px-2 font-semibold text-right">Distinct</th>
+                      <th className="py-1.5 px-2 font-semibold">Range / Len</th>
+                      <th className="py-1.5 px-2 font-semibold">PII</th>
+                      <th className="py-1.5 px-2 font-semibold">Samples</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-mono text-[11px] tabular-nums">
+                    {session.profiles.map((p) => {
+                      const isSel = p.name === activeCol;
+                      const rangeLabel =
+                        p.minNumeric !== undefined && p.maxNumeric !== undefined
+                          ? `${p.minNumeric}..${p.maxNumeric}`
+                          : `${p.minLength}–${p.maxLength}ch`;
+                      return (
+                        <tr
+                          key={p.name}
+                          onClick={() => setSelectedCol(p.name)}
+                          className={`cursor-pointer transition-colors ${
+                            isSel ? 'bg-emerald-50 font-semibold' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <td className="py-1.5 px-2 text-slate-500">{p.index + 1}</td>
+                          <td className={`py-1.5 px-2 ${isSel ? 'text-[#065f46]' : 'text-slate-900'}`}>{p.name}</td>
+                          <td className="py-1.5 px-2 text-[#047857]">{p.inferredType}</td>
+                          <td className="py-1.5 px-2 text-right text-slate-700">{p.nonNullCount.toLocaleString()}</td>
+                          <td className={`py-1.5 px-2 text-right ${p.nullCount > 0 ? 'text-red-700 font-bold' : 'text-slate-500'}`}>
+                            {p.nullCount.toLocaleString()}
+                          </td>
+                          <td className="py-1.5 px-2 text-right text-slate-700">{p.distinctCount.toLocaleString()}</td>
+                          <td className="py-1.5 px-2 font-sans text-[10.5px] text-slate-600 whitespace-nowrap">{rangeLabel}</td>
+                          <td className="py-1.5 px-2 font-sans text-[10.5px]">
+                            {p.piiSuspect ? <span className="text-amber-700 font-semibold">{p.piiSuspect}</span> : <span className="text-slate-400">—</span>}
+                          </td>
+                          <td className="py-1.5 px-2 text-slate-600 max-w-[160px] truncate" title={p.sampleValues.join(', ')}>
+                            {p.sampleValues.slice(0, 2).join(', ') || '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <div className="px-3 py-1 bg-slate-50 border-t border-slate-200 text-[10.5px] text-slate-500">
+                Click any row to edit that column&apos;s casting options.
+              </div>
+            </div>
           </div>
         )}
       </div>

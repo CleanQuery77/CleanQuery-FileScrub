@@ -1,5 +1,8 @@
 import React, { useState } from 'react';
 import { FileSession } from '../../types';
+import { audit } from '../../engine/audit';
+
+const formAudit = audit.forForm('HealthCheck');
 
 interface HealthCheckFormProps {
   session: FileSession | null;
@@ -38,7 +41,12 @@ export const HealthCheckForm: React.FC<HealthCheckFormProps> = ({ session }) => 
             <button
               key={k}
               type="button"
-              onClick={() => setFilter(k)}
+              onClick={() => {
+                if (filter !== k) {
+                  formAudit.action(`Changed health check filter: "${filter}" → "${k}".`);
+                  setFilter(k);
+                }
+              }}
               className={`px-2.5 py-1 text-[12px] font-medium rounded transition-colors capitalize ${
                 filter === k ? 'bg-white text-[#047857] font-semibold shadow-sm' : 'text-slate-600 hover:text-[#065f46]'
               }`}

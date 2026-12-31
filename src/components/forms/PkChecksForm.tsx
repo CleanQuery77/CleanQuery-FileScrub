@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Plus, Trash2, Sparkles } from 'lucide-react';
 import {
   CustomValidationRule,
@@ -9,6 +9,7 @@ import {
   ValidationRuleType,
 } from '../../types';
 import { REGEX_PRESETS, proposeRulesFromSession } from '../../engine/governance';
+import { isNullLike } from '../../engine/fileEngine';
 
 interface PkChecksFormProps {
   session: FileSession | null;
@@ -24,7 +25,6 @@ interface PkChecksFormProps {
   onApplyProposedRules: (pkCandidates: string[], rules: CustomValidationRule[]) => void;
   onToggleRule: (id: string) => void;
   onDeleteRule: (id: string) => void;
-  onRunCustomRules: () => void;
 }
 
 export const PkChecksForm: React.FC<PkChecksFormProps> = ({
@@ -41,7 +41,6 @@ export const PkChecksForm: React.FC<PkChecksFormProps> = ({
   onApplyProposedRules,
   onToggleRule,
   onDeleteRule,
-  onRunCustomRules,
 }) => {
   const [newCol, setNewCol] = useState('');
   const [newType, setNewType] = useState<ValidationRuleType>('not_null');
@@ -50,6 +49,18 @@ export const PkChecksForm: React.FC<PkChecksFormProps> = ({
   const [paramB, setParamB] = useState('');
   const [paramC, setParamC] = useState('not_null');
   const [paramD, setParamD] = useState('');
+
+  // Keep selected column & comparison/THEN column synchronized when the active file changes
+  useEffect(() => {
+    if (!session || session.headers.length === 0) return;
+    setNewCol((prev) => (session.headers.includes(prev) ? prev : session.headers[0]));
+    setParamB((prev) => {
+      if (newType === 'conditional' || newType === 'compare') {
+        return session.headers.includes(prev) ? prev : session.headers[1] || session.headers[0];
+      }
+      return prev;
+    });
+  }, [session?.fileName, session?.headers, newType]);
 
   if (!session || !session.isTextParsed) {
     return (
@@ -78,12 +89,14 @@ export const PkChecksForm: React.FC<PkChecksFormProps> = ({
 
   const handleCreateRule = (e: React.FormEvent) => {
     e.preventDefault();
-    const column = newCol || session.headers[0];
+    const column = session.headers.includes(newCol) ? newCol : session.headers[0];
     if (!column) return;
 
     const pB =
       newType === 'conditional' || newType === 'compare'
-        ? paramB || session.headers[1] || session.headers[0]
+        ? session.headers.includes(paramB)
+          ? paramB
+          : session.headers[1] || session.headers[0]
         : paramB.trim() || undefined;
     const pA = newType === 'compare' ? paramA || '>=' : paramA.trim();
 
@@ -93,7 +106,7 @@ export const PkChecksForm: React.FC<PkChecksFormProps> = ({
       min_max: `${column} between ${pA || '-∞'} and ${pB || '∞'}`,
       enum: `${column} in allowed list`,
       length: `${column} length [${pA || 0}, ${pB || '∞'}]`,
-      conditional: `If ${column}="${pA}" then ${pB} ${paramC}`,
+      conditional: `If ${column}="${pA}" then ${pB} ${paramC}${paramC === 'eq' ? ` "${paramD}"` : ''}`,
       compare: `${column} ${pA} ${pB}`,
       lookup: `${column} exists in lookup`,
     };
@@ -111,7 +124,7 @@ export const PkChecksForm: React.FC<PkChecksFormProps> = ({
     });
     setNewLabel('');
     setParamA('');
-    setParamB('');
+    if (newType !== 'conditional' && newType !== 'compare') setParamB('');
     setParamD('');
   };
 
@@ -123,7 +136,7 @@ export const PkChecksForm: React.FC<PkChecksFormProps> = ({
     let nullKeyRows = 0;
     for (const row of session.rows) {
       const parts = indices.map((i) => (row[i] ?? '').trim());
-      if (parts.some((p) => p === '')) {
+      if (parts.some((p) => isNullLike(p))) {
         nullKeyRows++;
         continue;
       }
@@ -367,16 +380,11 @@ export const PkChecksForm: React.FC<PkChecksFormProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="font-semibold text-[#065f46]">02. Validation, Conditional &amp; Cross-Column Rules</h3>
-            <p className="text-[12px] text-slate-600 mt-0.5">Supports NOT NULL, Regex presets, Range, Enum, When→Then conditions, and Column comparisons.</p>
+            <p className="text-[12px] text-slate-600 mt-0.5">Supports NOT NULL, Regex presets, Range, Enum, Length, When→Then conditions, and Column comparisons. Clicking <strong>+ Evaluate Rule</strong> adds and immediately evaluates the rule.</p>
           </div>
-          <button
-            type="button"
-            disabled={customRules.length === 0}
-            onClick={onRunCustomRules}
-            className="px-3.5 py-1.5 bg-[#047857] text-white text-[12px] font-medium rounded-md hover:bg-[#065f46] disabled:opacity-40 whitespace-nowrap"
-          >
-            Run Rules ({customRules.filter((r) => r.enabled).length} active)
-          </button>
+          <div className="text-[12px] font-mono text-slate-600">
+            {customRules.filter((r) => r.enabled).length} active rule(s)
+          </div>
         </div>
 
         <form onSubmit={handleCreateRule} className="space-y-2 p-3 bg-slate-50 border border-slate-200 rounded-md">
@@ -384,7 +392,7 @@ export const PkChecksForm: React.FC<PkChecksFormProps> = ({
             <label className="sm:col-span-3 block">
               <span className="text-[11px] text-slate-500">Primary Column</span>
               <select
-                value={newCol || session.headers[0] || ''}
+                value={session.headers.includes(newCol) ? newCol : session.headers[0] || ''}
                 onChange={(e) => setNewCol(e.target.value)}
                 className="mt-0.5 w-full px-2 py-1.5 text-[12px] border border-slate-300 rounded-md bg-white font-mono"
               >
@@ -398,9 +406,16 @@ export const PkChecksForm: React.FC<PkChecksFormProps> = ({
               <select
                 value={newType}
                 onChange={(e) => {
-                  setNewType(e.target.value as ValidationRuleType);
-                  setParamA('');
-                  setParamB('');
+                  const nextType = e.target.value as ValidationRuleType;
+                  setNewType(nextType);
+                  setParamA(nextType === 'compare' ? '>=' : '');
+                  setParamB(
+                    nextType === 'conditional' || nextType === 'compare'
+                      ? session.headers[1] || session.headers[0] || ''
+                      : ''
+                  );
+                  setParamC('not_null');
+                  setParamD('');
                 }}
                 className="mt-0.5 w-full px-2 py-1.5 text-[12px] border border-slate-300 rounded-md bg-white"
               >
@@ -489,13 +504,19 @@ export const PkChecksForm: React.FC<PkChecksFormProps> = ({
             <div className="sm:col-span-2">
               <button
                 type="submit"
-                className="w-full inline-flex items-center justify-center gap-1 px-3 py-1.5 text-[12px] font-medium bg-white border border-[#047857]/40 rounded-md hover:bg-emerald-50 text-[#047857] transition-colors"
+                className="w-full inline-flex items-center justify-center gap-1 px-3 py-1.5 text-[12px] font-semibold bg-[#047857] border border-[#065f46] rounded-md hover:bg-[#065f46] text-white transition-colors whitespace-nowrap"
               >
                 <Plus className="w-3.5 h-3.5" />
-                Add Rule
+                Evaluate Rule
               </button>
             </div>
           </div>
+
+          {newType === 'not_null' && (
+            <p className="text-[11px] text-sky-700 font-medium">
+              [Detects blanks, whitespace-only cells, NULL, N/A, #N/A, NA, None, NaN, nil, and undefined (case-insensitive). Rules run immediately when added.]
+            </p>
+          )}
 
           {newType === 'regex' && (
             <input
@@ -576,48 +597,73 @@ export const PkChecksForm: React.FC<PkChecksFormProps> = ({
         </form>
 
         {customRules.length > 0 && (
-          <div className="divide-y divide-slate-100 border-t border-slate-200">
-            {customRules.map((rule) => {
-              const res = ruleResults.find((r) => r.ruleId === rule.id);
-              return (
-                <div key={rule.id} className="py-2.5 flex flex-wrap items-center justify-between gap-3">
-                  <label className="flex items-center gap-2.5 cursor-pointer min-w-0">
-                    <input
-                      type="checkbox"
-                      checked={rule.enabled}
-                      onChange={() => onToggleRule(rule.id)}
-                      className="rounded border-slate-300 accent-[#047857]"
-                    />
-                    <div className="min-w-0">
-                      <div className="font-medium text-slate-900 truncate">{rule.label}</div>
-                      <div className="text-[11px] font-mono text-slate-500">
-                        {rule.column} · {rule.type}
-                        {rule.paramA ? ` (${rule.paramA}${rule.paramB ? ` → ${rule.paramB}` : ''})` : ''}
-                      </div>
-                    </div>
-                  </label>
-                  <div className="flex items-center gap-3 shrink-0">
-                    {res && (
-                      <div className="text-[12px] font-mono tabular-nums">
-                        <span className="text-emerald-700">{res.passed.toLocaleString()} ok</span>
-                        <span className="text-slate-300 mx-1.5">/</span>
-                        <span className={res.failed > 0 ? 'text-red-700 font-medium' : 'text-slate-500'}>
-                          {res.failed.toLocaleString()} fail
-                        </span>
-                      </div>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => onDeleteRule(rule.id)}
-                      title="Delete rule"
-                      className="p-1 text-slate-400 hover:text-red-700"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+          <div className="border border-slate-200 rounded-md bg-white overflow-x-auto">
+            <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 text-[12px] font-semibold text-slate-800">
+              Active Rules &amp; Evaluation Results ({customRules.length})
+            </div>
+            <table className="w-full text-left text-[12px] border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/70 text-slate-600 text-[11px]">
+                  <th className="py-1.5 px-3 font-semibold w-10">On</th>
+                  <th className="py-1.5 px-3 font-semibold">Rule Label</th>
+                  <th className="py-1.5 px-3 font-semibold">Column</th>
+                  <th className="py-1.5 px-3 font-semibold">Check Type</th>
+                  <th className="py-1.5 px-3 font-semibold">Options / Criteria</th>
+                  <th className="py-1.5 px-3 font-semibold text-right">Passed</th>
+                  <th className="py-1.5 px-3 font-semibold text-right">Failed</th>
+                  <th className="py-1.5 px-3 font-semibold text-right w-14">Del</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {customRules.map((rule) => {
+                  const res = ruleResults.find((r) => r.ruleId === rule.id);
+                  const criteria =
+                    rule.type === 'not_null'
+                      ? 'Not blank / null token'
+                      : rule.type === 'conditional'
+                      ? `WHEN "${rule.paramA}" → THEN ${rule.paramB || ''} ${rule.paramC || 'not_null'}${rule.paramD ? ` "${rule.paramD}"` : ''}`
+                      : rule.type === 'compare'
+                      ? `${rule.paramA || '>='} ${rule.paramB || ''}`
+                      : rule.type === 'min_max' || rule.type === 'length'
+                      ? `[${rule.paramA || '-∞'}, ${rule.paramB || '∞'}]`
+                      : rule.paramA || '—';
+                  return (
+                    <tr key={rule.id} className={!rule.enabled ? 'opacity-60 bg-slate-50/40' : 'hover:bg-emerald-50/30'}>
+                      <td className="py-2 px-3">
+                        <input
+                          type="checkbox"
+                          checked={rule.enabled}
+                          onChange={() => onToggleRule(rule.id)}
+                          className="rounded border-slate-300 accent-[#047857] cursor-pointer"
+                        />
+                      </td>
+                      <td className="py-2 px-3 font-medium text-slate-900">{rule.label}</td>
+                      <td className="py-2 px-3 font-mono text-slate-800">{rule.column}</td>
+                      <td className="py-2 px-3 font-mono text-[11px] text-[#065f46]">{rule.type}</td>
+                      <td className="py-2 px-3 font-mono text-[11px] text-slate-600 max-w-[260px] truncate" title={criteria}>
+                        {criteria}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-emerald-700">
+                        {!rule.enabled ? '—' : res ? res.passed.toLocaleString() : '…'}
+                      </td>
+                      <td className={`py-2 px-3 text-right font-mono tabular-nums ${res && res.failed > 0 ? 'text-red-700 font-bold' : 'text-slate-500'}`}>
+                        {!rule.enabled ? 'Disabled' : res ? res.failed.toLocaleString() : 'Pending'}
+                      </td>
+                      <td className="py-2 px-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => onDeleteRule(rule.id)}
+                          title="Delete rule"
+                          className="p-1 text-slate-400 hover:text-red-700"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
         )}
 
@@ -644,6 +690,156 @@ export const PkChecksForm: React.FC<PkChecksFormProps> = ({
             </div>
           </div>
         )}
+
+        {/* Active File Column Profile Table */}
+        <div className="border border-slate-200 rounded-md bg-white overflow-x-auto">
+          <div className="px-3 py-2 bg-emerald-50/70 border-b border-emerald-200 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[12px] font-semibold text-[#065f46]">
+              Column Profile — Active File ({session.fileName} · {session.totalRows.toLocaleString()} rows · {session.profiles.length} cols)
+            </span>
+            <span className="text-[11px] text-slate-600">
+              Click any column row to select it as Primary Column above.
+            </span>
+          </div>
+          <table className="w-full text-left text-[12px] border-collapse">
+            <thead>
+              <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 text-[11px]">
+                <th className="py-1.5 px-2.5 font-semibold">#</th>
+                <th className="py-1.5 px-2.5 font-semibold">Column</th>
+                <th className="py-1.5 px-2.5 font-semibold">Inferred Type</th>
+                <th className="py-1.5 px-2.5 font-semibold text-right">Non-Null</th>
+                <th className="py-1.5 px-2.5 font-semibold text-right">Null / Blank</th>
+                <th className="py-1.5 px-2.5 font-semibold text-right">Distinct</th>
+                <th className="py-1.5 px-2.5 font-semibold">Range / Length</th>
+                <th className="py-1.5 px-2.5 font-semibold">PII</th>
+                <th className="py-1.5 px-2.5 font-semibold">Sample Values</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 font-mono text-[11.5px] tabular-nums">
+              {session.profiles.map((p) => {
+                const isSelected = (session.headers.includes(newCol) ? newCol : session.headers[0]) === p.name;
+                const rangeLabel =
+                  p.minNumeric !== undefined && p.maxNumeric !== undefined
+                    ? `${p.minNumeric} .. ${p.maxNumeric}`
+                    : `${p.minLength}–${p.maxLength} chars`;
+                return (
+                  <tr
+                    key={p.name}
+                    onClick={() => setNewCol(p.name)}
+                    className={`cursor-pointer transition-colors ${
+                      isSelected ? 'bg-emerald-50 ring-1 ring-inset ring-[#047857]/40' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <td className="py-1.5 px-2.5 text-slate-500">{p.index + 1}</td>
+                    <td className="py-1.5 px-2.5 font-semibold text-slate-900">{p.name}</td>
+                    <td className="py-1.5 px-2.5 text-[#047857]">{p.inferredType}</td>
+                    <td className="py-1.5 px-2.5 text-right text-slate-700">{p.nonNullCount.toLocaleString()}</td>
+                    <td className={`py-1.5 px-2.5 text-right ${p.nullCount > 0 ? 'text-red-700 font-bold' : 'text-slate-500'}`}>
+                      {p.nullCount.toLocaleString()}
+                    </td>
+                    <td className="py-1.5 px-2.5 text-right text-slate-700">{p.distinctCount.toLocaleString()}</td>
+                    <td className="py-1.5 px-2.5 text-slate-600 font-sans text-[11px]">{rangeLabel}</td>
+                    <td className="py-1.5 px-2.5 font-sans text-[11px]">
+                      {p.piiSuspect ? <span className="text-amber-700 font-semibold">{p.piiSuspect}</span> : <span className="text-slate-400">—</span>}
+                    </td>
+                    <td className="py-1.5 px-2.5 text-slate-600 max-w-[260px] truncate" title={p.sampleValues.join(', ')}>
+                      {p.sampleValues.slice(0, 3).join(', ') || '—'}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Validation Rule Reference Guide Table */}
+        <div className="border border-slate-200 rounded-md bg-white overflow-x-auto">
+          <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 text-[12px] font-semibold text-[#065f46]">
+            Validation Rule Reference Guide — How Each Check Works
+          </div>
+          <table className="w-full text-left text-[12px] border-collapse">
+            <thead>
+              <tr className="border-b border-slate-200 bg-slate-50/70 text-slate-600 text-[11px]">
+                <th className="py-1.5 px-3 font-semibold w-40">Rule Type</th>
+                <th className="py-1.5 px-3 font-semibold">What It Does</th>
+                <th className="py-1.5 px-3 font-semibold w-44">Applicable Data Types</th>
+                <th className="py-1.5 px-3 font-semibold w-52">Sample Option / Input Values</th>
+                <th className="py-1.5 px-3 font-semibold w-56">Example</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 align-top">
+              {[
+                {
+                  name: 'Not Null',
+                  code: 'not_null',
+                  desc: 'Flags empty cells, whitespace-only text, and null tokens (null, N/A, #N/A, NA, None, NaN, nil, undefined — case-insensitive).',
+                  types: 'All types (String, Int64, Float64, Decimal, Boolean, Date, Timestamp)',
+                  sample: 'No parameters required (optional Label only).',
+                  example: 'order_id → fails "", "   ", "NULL", "N/A".',
+                },
+                {
+                  name: 'Regex (+ Presets)',
+                  code: 'regex',
+                  desc: 'Tests every non-blank cell against a regular expression or built-in preset. Blank cells pass (pair with Not Null if required).',
+                  types: 'String (codes, emails, phones, IDs, dates stored as text)',
+                  sample: 'Preset (Email, Phone, UUID, ISO Date) or ^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$',
+                  example: 'email → passes "a@b.com", fails "not-an-email".',
+                },
+                {
+                  name: 'Min / Max Range',
+                  code: 'min_max',
+                  desc: 'Checks that values are valid numbers inside [Min, Max]. Strips $, €, £, ¥, commas, and (123) negatives. Leave either bound blank for one-sided checks.',
+                  types: 'Int64, Float64, Decimal (or numeric strings)',
+                  sample: 'Min: 0, Max: 50000 (or Min: 1, Max: blank).',
+                  example: 'amount with [0, 50000] → fails "-5" and "75000".',
+                },
+                {
+                  name: 'Allowed Enum List',
+                  code: 'enum',
+                  desc: 'Verifies each cell matches one of the approved comma-separated values (case-insensitive, trimmed).',
+                  types: 'String, Boolean, status/category/code columns',
+                  sample: 'settled,pending,refunded  or  USD,EUR,GBP',
+                  example: 'currency → passes "USD"/"usd", fails "XYZ".',
+                },
+                {
+                  name: 'Length Bounds',
+                  code: 'length',
+                  desc: 'Checks that the character count of each cell falls within [Min Length, Max Length]. Leave either blank for one-sided checks.',
+                  types: 'String, fixed codes (ISO country, ZIP, SKU, account ID)',
+                  sample: 'Min Length: 2, Max Length: 2 (or Min: 5, Max: 10).',
+                  example: 'country_code [2, 2] → passes "US", fails "USA".',
+                },
+                {
+                  name: 'When → Then (Conditional)',
+                  code: 'conditional',
+                  desc: 'When the Primary Column matches a trigger value (blank trigger matches nulls), enforces a check on the THEN column.',
+                  types: 'Any trigger type; THEN supports Not Null (all), >0 / <0 (numeric), Equals (all)',
+                  sample: 'WHEN: refunded, THEN: refund_amt, Check: > 0 (or Equals + expected text).',
+                  example: 'If status="refunded" then refund_amt must be > 0.',
+                },
+                {
+                  name: 'Cross-Column Compare',
+                  code: 'compare',
+                  desc: 'Compares Primary Column against Other Column row-by-row using numeric, ISO date, or case-insensitive text ordering.',
+                  types: 'Int64, Float64, Decimal, Date, Timestamp, or comparable String',
+                  sample: 'Operator: >=, <=, >, <, ==, !=  +  Other Column.',
+                  example: 'ship_date >= order_date or net_amt <= gross_amt.',
+                },
+              ].map((row) => (
+                <tr key={row.code} className="hover:bg-slate-50/70">
+                  <td className="py-2 px-3">
+                    <div className="font-semibold text-slate-900">{row.name}</div>
+                    <div className="font-mono text-[10.5px] text-[#047857]">{row.code}</div>
+                  </td>
+                  <td className="py-2 px-3 text-slate-700 leading-snug">{row.desc}</td>
+                  <td className="py-2 px-3 text-slate-700 text-[11.5px] leading-snug">{row.types}</td>
+                  <td className="py-2 px-3 font-mono text-[11px] text-slate-700 leading-snug">{row.sample}</td>
+                  <td className="py-2 px-3 font-mono text-[11px] text-slate-600 leading-snug">{row.example}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );

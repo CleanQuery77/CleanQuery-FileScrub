@@ -28,6 +28,7 @@ import {
   buildDefaultCastRules,
   buildTransformSignature,
   executeTransformAsync,
+  formatRejectionBreakdown,
   generateTestCsvString,
   ingestBlobStreaming,
   runCustomRules,
@@ -187,11 +188,19 @@ export default function App() {
   };
 
   const handleSaveConfig = (next: EngineConfig) => {
+    const changes: string[] = [];
+    (Object.keys(next) as Array<keyof EngineConfig>).forEach((key) => {
+      if (config[key] !== next[key]) {
+        changes.push(`${String(key)}: "${String(config[key])}" → "${String(next[key])}"`);
+      }
+    });
     setConfig(next);
     saveConfig(next);
     audit.setMaskPii(next.auditMaskPii);
     audit.forForm('EngineConfig').action(
-      `Updated config: RAM ${next.maxRamMb} MB, max file ${next.maxFileSizeMb} MB, font=${next.uiFontSize}px, buttons=${next.uiButtonScale}, auditDir=${next.auditDir}, strict=${next.strictMode}, maskPii=${next.auditMaskPii}.`
+      changes.length > 0
+        ? `Saved config changes — ${changes.join('; ')}`
+        : `Saved config (no field values changed): RAM ${next.maxRamMb} MB, max file ${next.maxFileSizeMb} MB, templates=${next.templatesDir}.`
     );
   };
 
@@ -241,6 +250,42 @@ export default function App() {
         skippedFiles: skipped,
       });
       return null;
+    }
+
+    const tplDir = (config.templatesDir?.trim() || './templates').replace(/[\\/]+$/, '');
+    const slugifyTpl = (s: string) =>
+      s.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'template';
+
+    if (templateChoice.mode === 'none') {
+      ingestAudit.info(
+        `Pre-ingest template check for "${params.fileName}": No Template selected (ad-hoc run using auto-inferred column types).`,
+        cid
+      );
+    } else if (templateChoice.mode === 'existing') {
+      const tpl =
+        templates.find((t) => t.id === templateChoice.existingTemplateId) ?? templates[0];
+      if (tpl) {
+        const tplPath = `${tplDir}/${slugifyTpl(tpl.name)}.template.json`;
+        ingestAudit.info(
+          `Pre-ingest template check for "${params.fileName}": Existing Template — name="${tpl.name}" (v${tpl.version}), path="${tplPath}" (${tpl.pkColumns.length} PK, ${tpl.customRules.length} rules, ${tpl.castRules.length} casts).`,
+          cid
+        );
+      } else {
+        ingestAudit.warn(
+          `Pre-ingest template check for "${params.fileName}": Existing Template mode selected, but no template found in "${tplDir}".`,
+          'E-TPL-001'
+        );
+      }
+    } else if (templateChoice.mode === 'new') {
+      const newName = templateChoice.newTemplateName.trim();
+      const tplPath = `${tplDir}/${slugifyTpl(newName)}.template.json`;
+      const descPart = templateChoice.newTemplateDescription.trim()
+        ? `, description="${templateChoice.newTemplateDescription.trim()}"`
+        : '';
+      ingestAudit.info(
+        `Pre-ingest template check for "${params.fileName}": Create New Template — name="${newName}", path="${tplPath}"${descPart}.`,
+        cid
+      );
     }
 
     ingestAudit.info(
@@ -706,23 +751,70 @@ export default function App() {
     audit.forForm('IngestEngine').warn('User requested cancellation of active ingestion.', 'E-ING-099');
   };
 
+  const DEDUP_POLICY_DESCRIPTIONS: Record<DedupPolicy, string> = {
+    none: 'Keep All Rows (Report Only — duplicates remain in export)',
+    keep_first: 'Keep First Occurrence (earliest row kept; extras quarantined)',
+    keep_last: 'Keep Last Occurrence (latest row kept; earlier copies quarantined)',
+    quarantine_all_dups: 'Quarantine All Duplicates (every copy of duplicated keys moved to quarantine)',
+  };
+
+  const logPkCheckDetails = (res: PkCheckResult, activePolicy: DedupPolicy) => {
+    const pkAudit = audit.forForm('PkChecks');
+    const policyLabel = DEDUP_POLICY_DESCRIPTIONS[activePolicy];
+    const sampleDupTxt =
+      res.sampleDuplicates.length > 0
+        ? ` Sample duplicate keys: ${res.sampleDuplicates
+            .slice(0, 8)
+            .map((d) => `"${d.key}" (${d.count}x, rows ${d.rows.join(',')})`)
+            .join('; ')}.`
+        : '';
+    const baseMsg = `PK Check on [${res.columns.join(' + ')}] | Policy: ${activePolicy} (${policyLabel}) | Total: ${res.totalRows.toLocaleString()}, Unique: ${res.uniqueKeys.toLocaleString()}, Dup Groups: ${res.duplicateKeyGroups.toLocaleString()}, Extra Dup Rows: ${res.duplicateRowCount.toLocaleString()}, Blank/Null Key Rows: ${res.nullKeyRows.toLocaleString()}.${sampleDupTxt}`;
+
+    if (res.duplicateRowCount > 0 && activePolicy === 'none') {
+      pkAudit.warn(`${baseMsg} ACTION REQUIRED: Duplicates are unresolved because policy is 'none'.`, 'E-PK-DUP');
+    } else if (res.duplicateRowCount > 0) {
+      pkAudit.info(`${baseMsg} Resolution active: duplicates will be handled using '${activePolicy}' during transform/export.`);
+    } else if (res.nullKeyRows > 0) {
+      pkAudit.warn(`${baseMsg} Note: ${res.nullKeyRows.toLocaleString()} row(s) have blank/null PK values.`, 'E-PK-NULL');
+    } else {
+      pkAudit.info(`${baseMsg} PASS: Every key is unique and non-null.`);
+    }
+  };
+
+  const logCustomRuleDetails = (rulesSnapshot: CustomValidationRule[], results: RuleCheckResult[]) => {
+    const pkAudit = audit.forForm('PkChecks');
+    const totalFail = results.reduce((acc, r) => acc + r.failed, 0);
+    const totalRules = rulesSnapshot.filter((r) => r.enabled).length;
+    pkAudit.info(
+      `Evaluated ${results.length}/${totalRules} active validation rule(s) — ${totalFail.toLocaleString()} total failing row check(s).`
+    );
+    results.forEach((r) => {
+      const ruleDef = rulesSnapshot.find((def) => def.id === r.ruleId);
+      const spec = ruleDef
+        ? `type=${ruleDef.type}, col="${ruleDef.column}"${ruleDef.paramA ? `, paramA="${ruleDef.paramA}"` : ''}${ruleDef.paramB ? `, paramB="${ruleDef.paramB}"` : ''}${ruleDef.paramC ? `, op="${ruleDef.paramC}"` : ''}${ruleDef.paramD ? `, expected="${ruleDef.paramD}"` : ''}`
+        : `col="${r.column}"`;
+      if (r.failed > 0) {
+        const samples = r.sampleFailures
+          .slice(0, 5)
+          .map((f) => `Row ${f.rowNum}: "${f.value}" (${f.reason})`)
+          .join('; ');
+        pkAudit.warn(
+          `Rule "${r.label}" [${spec}] — PASS: ${r.passed.toLocaleString()}, FAIL: ${r.failed.toLocaleString()}. Samples: ${samples}`,
+          'E-VAL-FAIL'
+        );
+      } else {
+        pkAudit.info(
+          `Rule "${r.label}" [${spec}] — PASS: ${r.passed.toLocaleString()}, FAIL: 0.`
+        );
+      }
+    });
+  };
+
   const handleRunPkCheck = () => {
     if (!session || pkColumns.length === 0) return;
     const res = runPkCheck(session, pkColumns);
     setPkResult(res);
-    audit.forForm('PkChecks').action(
-      `Executed PK check on [${pkColumns.join(', ')}]: ${res.duplicateKeyGroups} dup groups, ${res.duplicateRowCount} extra rows, ${res.nullKeyRows} null key rows.`
-    );
-  };
-
-  const handleRunCustomRules = () => {
-    if (!session) return;
-    const res = runCustomRules(session, customRules);
-    setRuleResults(res);
-    const totalFail = res.reduce((acc, r) => acc + r.failed, 0);
-    audit.forForm('PkChecks').action(
-      `Evaluated ${res.length} custom validation rules (${totalFail} total failing cell checks).`
-    );
+    logPkCheckDetails(res, dedupPolicy);
   };
 
   const syncActiveTemplate = (
@@ -859,8 +951,15 @@ export default function App() {
           );
         } else {
           castAudit.info(
-            `Schema/cast run finished in ${result.elapsedMs} ms — Clean: ${result.summary.cleanRows.toLocaleString()}, Rejected: ${result.summary.rejectedRows.toLocaleString()}, Coerced nulls: ${result.summary.coercedNulls.toLocaleString()}, Lossy: ${result.summary.lossyConversions.toLocaleString()}.`
+            `Schema/cast run finished in ${result.elapsedMs} ms — Clean: ${result.summary.cleanRows.toLocaleString()}, Rejected: ${result.summary.rejectedRows.toLocaleString()}, Deduped: ${result.summary.dedupedRows.toLocaleString()}, Coerced nulls: ${result.summary.coercedNulls.toLocaleString()}, Lossy: ${result.summary.lossyConversions.toLocaleString()}.`
           );
+          if (result.rejectedRows.length > 0) {
+            const breakdown = formatRejectionBreakdown(result.rejectedRows);
+            castAudit.warn(
+              `Rejected rows grouped by reason (${result.rejectedRows.length.toLocaleString()} total): ${breakdown}`,
+              'E-REJ-GRP'
+            );
+          }
         }
       }
     } catch (err) {
@@ -1036,20 +1135,48 @@ export default function App() {
             pkResult={pkResult}
             ruleResults={ruleResults}
             onChangePkColumns={(cols) => {
+              const added = cols.filter((c) => !pkColumns.includes(c));
+              const removed = pkColumns.filter((c) => !cols.includes(c));
               setPkColumns(cols);
               syncActiveTemplate({ pkColumns: cols });
+              const diffNote = [
+                added.length > 0 ? `added [${added.join(', ')}]` : '',
+                removed.length > 0 ? `removed [${removed.join(', ')}]` : '',
+              ]
+                .filter(Boolean)
+                .join(', ');
+              audit.forForm('PkChecks').action(
+                `Updated Primary Key columns (${diffNote || 'changed'}) → active PK: [${cols.join(' + ') || 'none'}].`
+              );
+              if (session && cols.length > 0) {
+                const res = runPkCheck(session, cols);
+                setPkResult(res);
+                logPkCheckDetails(res, dedupPolicy);
+              } else {
+                setPkResult(null);
+              }
             }}
             onChangeDedupPolicy={(policy) => {
+              const prev = dedupPolicy;
               setDedupPolicy(policy);
               syncActiveTemplate({ dedupPolicy: policy });
-              audit.forForm('PkChecks').action(`Set duplicate PK policy to "${policy}".`);
+              audit.forForm('PkChecks').action(
+                `Changed Deduplication Policy: "${prev}" → "${policy}" (${DEDUP_POLICY_DESCRIPTIONS[policy]}).`
+              );
             }}
             onRunPkCheck={handleRunPkCheck}
             onAddRule={(rule) => {
               const next = [...customRules, rule];
               setCustomRules(next);
               syncActiveTemplate({ customRules: next });
-              audit.forForm('PkChecks').action(`Added custom rule "${rule.label}" on column "${rule.column}".`);
+              audit.forForm('PkChecks').action(
+                `Added validation rule "${rule.label}" [type=${rule.type}, col="${rule.column}"${rule.paramA ? `, paramA="${rule.paramA}"` : ''}${rule.paramB ? `, paramB="${rule.paramB}"` : ''}${rule.paramC ? `, op="${rule.paramC}"` : ''}${rule.paramD ? `, expected="${rule.paramD}"` : ''}].`
+              );
+              if (session) {
+                const res = runCustomRules(session, next);
+                setRuleResults(res);
+                logCustomRuleDetails(next, res);
+              }
             }}
             onApplyProposedRules={(pkCandidates, rules) => {
               const nextPk = pkCandidates.length > 0 ? pkCandidates : pkColumns;
@@ -1057,20 +1184,50 @@ export default function App() {
               if (pkCandidates.length > 0) setPkColumns(pkCandidates);
               setCustomRules(nextRules);
               syncActiveTemplate({ pkColumns: nextPk, customRules: nextRules });
-              audit.forForm('PkChecks').action(`Auto-proposed ${rules.length} rules and ${pkCandidates.length} PK candidate column(s).`);
+              audit.forForm('PkChecks').action(
+                `Auto-suggested ${rules.length} validation rule(s) and ${pkCandidates.length} PK candidate column(s): [${nextPk.join(' + ') || 'none'}].`
+              );
+              if (session && nextPk.length > 0) {
+                const pkRes = runPkCheck(session, nextPk);
+                setPkResult(pkRes);
+                logPkCheckDetails(pkRes, dedupPolicy);
+              }
+              if (session) {
+                const ruleRes = runCustomRules(session, nextRules);
+                setRuleResults(ruleRes);
+                logCustomRuleDetails(nextRules, ruleRes);
+              }
             }}
             onToggleRule={(idToToggle) => {
+              const target = customRules.find((r) => r.id === idToToggle);
               const next = customRules.map((r) => (r.id === idToToggle ? { ...r, enabled: !r.enabled } : r));
               setCustomRules(next);
               syncActiveTemplate({ customRules: next });
+              if (target) {
+                audit.forForm('PkChecks').action(
+                  `Toggled rule "${target.label}" (col="${target.column}"): enabled ${String(target.enabled)} → ${String(!target.enabled)}.`
+                );
+              }
+              if (session) {
+                const res = runCustomRules(session, next);
+                setRuleResults(res);
+                logCustomRuleDetails(next, res);
+              }
             }}
             onDeleteRule={(idToDelete) => {
+              const target = customRules.find((r) => r.id === idToDelete);
               const next = customRules.filter((r) => r.id !== idToDelete);
               setCustomRules(next);
               syncActiveTemplate({ customRules: next });
-              audit.forForm('PkChecks').action(`Deleted custom rule ${idToDelete}.`);
+              audit.forForm('PkChecks').action(
+                target
+                  ? `Deleted validation rule "${target.label}" [type=${target.type}, col="${target.column}"].`
+                  : `Deleted validation rule ${idToDelete}.`
+              );
+              if (session) {
+                setRuleResults(runCustomRules(session, next));
+              }
             }}
-            onRunCustomRules={handleRunCustomRules}
           />
         );
       case 'schema_cast':

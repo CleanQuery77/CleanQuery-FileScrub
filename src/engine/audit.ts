@@ -61,13 +61,18 @@ class AuditEngine {
     if (this.started) return;
     this.started = true;
     this.currentCorrelationId = `ses-${Date.now().toString(36)}`;
-    this.log('INFO', 'AppLifecycle', 'System', 'Audit session started on application load.');
+    this.log('INFO', 'AppLifecycle', 'System', 'APP_BOOT: CleanQuery-FileScrub audit session started on application load.');
 
     if (typeof window !== 'undefined') {
-      window.addEventListener('beforeunload', () => {
-        this.log('INFO', 'AppLifecycle', 'System', 'Audit session flushing and closing on application shutdown.');
+      let flushedShutdown = false;
+      const onClose = (reason: string) => {
+        if (flushedShutdown) return;
+        flushedShutdown = true;
+        this.log('INFO', 'AppLifecycle', 'System', `APP_SHUTDOWN: Audit session flushing and closing (${reason}).`);
         this.persist();
-      });
+      };
+      window.addEventListener('beforeunload', () => onClose('beforeunload'));
+      window.addEventListener('pagehide', () => onClose('pagehide'));
       window.addEventListener('error', (ev) => {
         this.log(
           'CRITICAL',

@@ -18,6 +18,7 @@ import {
   executeExportStreamAsync,
   executeTransform,
   executeTransformAsync,
+  formatRejectionBreakdown,
   serializeCsv,
 } from '../../engine/fileEngine';
 import { buildMinimalXlsxBlob } from '../../engine/sampleDataGenerator';
@@ -396,6 +397,12 @@ export const ExportForm: React.FC<ExportFormProps> = ({
       formAudit.action(
         `Exported & verified "${outName}" (${cleanRows.length} rows, ${rejectedRows.length} rejected, ${summary.dedupedRows} deduped, ${summary.lossyConversions} lossy, output SHA-256 ${outputSha256.slice(0, 16)}...).`
       );
+      if (rejectedRows.length > 0) {
+        formAudit.warn(
+          `Export excluded ${rejectedRows.length.toLocaleString()} rejected row(s) grouped by reason: ${formatRejectionBreakdown(rejectedRows)}`,
+          'E-REJ-GRP'
+        );
+      }
 
       if (config.exportChecksumSidecar) {
         const manifest = {
@@ -450,7 +457,9 @@ export const ExportForm: React.FC<ExportFormProps> = ({
     } else {
       downloadTextFile(outName, serializeCsv(headers, rows), 'text/csv;charset=utf-8');
     }
-    formAudit.action(`Exported quarantine dead-letter file "${outName}" (${rejectedRows.length} rows).`);
+    formAudit.action(
+      `Exported quarantine dead-letter file "${outName}" (${rejectedRows.length} rows). Reasons: ${formatRejectionBreakdown(rejectedRows)}`
+    );
     setExportedNote(`Downloaded ${outName} (${rejectedRows.length} rejected rows).`);
   };
 

@@ -178,7 +178,7 @@ const HELP_SCREEN_TABLES: HelpScreenSection[] = [
       { item: 'Step 1 — Select Primary Key', whatItDoes: 'Click one or more column buttons that uniquely identify a row (e.g., Order_ID).', tip: 'Use "Auto-Suggest Key & Rules" to get a quick head start.' },
       { item: 'Duplicate Warning Banner', whatItDoes: 'Automatically warns you if your chosen Primary Key contains duplicate rows.', tip: 'If duplicates appear, choose a Deduplication Policy in Step 2.' },
       { item: 'Step 2 — Deduplication Policy', whatItDoes: 'Choose whether to keep all rows, keep first, keep last, or quarantine all duplicates on export.', tip: 'Extra/duplicate rows are safely saved to a separate quarantine file.' },
-      { item: 'Custom Validation Rules', whatItDoes: 'Add checks like Not Null, Regex pattern, Min/Max range, Allowed list, Length, When→Then, or Compare columns.', tip: 'Click "Run Rules" to see pass/fail counts and sample problem rows.' },
+      { item: 'Custom Validation Rules', whatItDoes: 'Add checks like Not Null, Regex pattern, Min/Max range, Allowed list, Length, When→Then, or Compare columns.', tip: 'Click "+ Evaluate Rule" to add and immediately evaluate pass/fail counts, review the Column Profile table, or check the Rule Reference Guide below.' },
     ],
   },
   {

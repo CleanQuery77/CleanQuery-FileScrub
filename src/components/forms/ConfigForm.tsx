@@ -1,6 +1,9 @@
 import React, { useState } from 'react';
 import { EngineConfig } from '../../types';
 import { DEFAULT_CONFIG, computeChunkSizeBytes, computeRustBatchRows, formatBytes, validateConfig } from '../../engine/config';
+import { audit } from '../../engine/audit';
+
+const cfgAudit = audit.forForm('EngineConfig');
 
 interface ConfigFormProps {
   config: EngineConfig;
@@ -22,7 +25,10 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    if (issues.length > 0) return;
+    if (issues.length > 0) {
+      cfgAudit.warn(`Blocked config save due to validation issue(s): ${issues.map((i) => `${i.field}: ${i.message}`).join('; ')}`, 'E-CFG-VAL');
+      return;
+    }
     onSaveConfig(draft);
     setSavedNotice('Saved and enforced immediately for all subsequent reads and audit writes.');
   };
@@ -30,6 +36,7 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
   const handleReset = () => {
     setDraft({ ...DEFAULT_CONFIG });
     setSavedNotice(null);
+    cfgAudit.action('Loaded default Engine Config values into editor draft (pending Save).');
   };
 
   return (
@@ -94,6 +101,7 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
                     onClick={() => {
                       update('uiButtonScale', preset.id);
                       update('uiFontSize', preset.font);
+                      cfgAudit.action(`Selected display preset "${preset.label}" (${preset.font}px font, pending Save).`);
                     }}
                     className={`px-3 py-1.5 rounded-md font-semibold border transition-colors ${
                       active

@@ -128,11 +128,27 @@ export const IngestForm: React.FC<IngestFormProps> = ({
     if (files.length > 0) onSelectFiles(files);
   };
 
+  const getTemplatePath = (name: string) => {
+    const dir = (config.templatesDir?.trim() || './templates').replace(/[\\/]+$/, '');
+    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'template';
+    return `${dir}/${slug}.template.json`;
+  };
+
   const handleModeChange = (mode: IngestTemplateMode) => {
     const nextId =
       mode === 'existing'
         ? templateChoice.existingTemplateId || templates[0]?.id || ''
         : templateChoice.existingTemplateId;
+    const nextTpl = templates.find((t) => t.id === nextId) ?? templates[0] ?? null;
+    const detail =
+      mode === 'none'
+        ? 'No Template (ad-hoc run)'
+        : mode === 'existing' && nextTpl
+        ? `Existing Template — name="${nextTpl.name}" (v${nextTpl.version}), path="${getTemplatePath(nextTpl.name)}"`
+        : mode === 'new'
+        ? `Create New Template — name="${templateChoice.newTemplateName.trim() || '(pending)'}"${templateChoice.newTemplateName.trim() ? `, path="${getTemplatePath(templateChoice.newTemplateName.trim())}"` : ''}`
+        : mode;
+    audit.forForm('IngestEngine').action(`Selected Rule Template mode: "${templateChoice.mode}" → "${mode}" [${detail}].`);
     onChangeTemplateChoice({ ...templateChoice, mode, existingTemplateId: nextId });
   };
 
@@ -306,9 +322,15 @@ export const IngestForm: React.FC<IngestFormProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 <select
                   value={selectedTemplate?.id ?? ''}
-                  onChange={(e) =>
-                    onChangeTemplateChoice({ ...templateChoice, existingTemplateId: e.target.value })
-                  }
+                  onChange={(e) => {
+                    const picked = templates.find((t) => t.id === e.target.value);
+                    if (picked) {
+                      audit.forForm('IngestEngine').action(
+                        `Selected Existing Template: name="${picked.name}" (v${picked.version}), path="${getTemplatePath(picked.name)}".`
+                      );
+                    }
+                    onChangeTemplateChoice({ ...templateChoice, existingTemplateId: e.target.value });
+                  }}
                   className="flex-1 min-w-[210px] px-2.5 py-1.5 text-[12px] border border-slate-300 rounded-md bg-white text-slate-900"
                 >
                   {templates.map((t) => (
