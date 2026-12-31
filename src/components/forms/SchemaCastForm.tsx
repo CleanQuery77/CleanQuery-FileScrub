@@ -320,11 +320,14 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Column table */}
-        <div className="lg:col-span-7 overflow-x-auto">
+        <div className="lg:col-span-7 space-y-2 overflow-x-auto">
+          <div className="px-3 py-1.5 bg-emerald-50 border border-emerald-200 rounded-md text-[12px] text-[#065f46]">
+            <strong>Tip:</strong> Click any <strong>column button</strong> below to open its rename, default value, formatting, and live preview options on the right.
+          </div>
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="bg-emerald-50/50 border-b border-emerald-200/80 text-[12px] text-[#065f46]">
-                <th className="py-2 pl-2 pr-2 font-medium">Column</th>
+                <th className="py-2 pl-2 pr-2 font-medium">Column (Click to Edit)</th>
                 <th className="py-2 pr-2 font-medium">Detected</th>
                 <th className="py-2 pr-2 font-medium">Target Type</th>
                 <th className="py-2 pr-2 font-medium">On Failure</th>
@@ -342,26 +345,52 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
                   <tr
                     key={rule.column}
                     onClick={() => setSelectedCol(rule.column)}
-                    className={`cursor-pointer ${isSel ? 'bg-emerald-50/80' : 'hover:bg-emerald-50/35'}`}
+                    className={`cursor-pointer ${isSel ? 'bg-emerald-50/70' : 'hover:bg-emerald-50/30'}`}
                   >
-                    <td className="py-2 pl-2 pr-2 font-mono text-[12px] font-medium text-slate-900">
-                      <div>
-                        {rule.column}
-                        {lossy && (
-                          <span
-                            className={`ml-1.5 text-[10.5px] font-sans font-medium ${
-                              rule.allowLossy ? 'text-amber-700' : 'text-red-700'
-                            }`}
-                          >
-                            {rule.allowLossy ? '(lossy ok)' : '(confirm loss)'}
-                          </span>
-                        )}
-                      </div>
-                      {rule.renameTo?.trim() && rule.renameTo.trim() !== rule.column && (
-                        <div className="text-[11px] text-[#047857] font-semibold">
-                          → {rule.renameTo.trim()}
+                    <td className="py-2 pl-1 pr-2">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedCol(rule.column);
+                        }}
+                        className={`w-full text-left px-3 py-2 rounded-md border-2 transition-all flex items-center justify-between gap-2 ${
+                          isSel
+                            ? 'bg-[#047857] border-[#065f46] text-white shadow-sm ring-2 ring-[#10B981]/50'
+                            : 'bg-white border-emerald-300 text-slate-900 hover:bg-emerald-50 hover:border-[#047857] shadow-xs'
+                        }`}
+                      >
+                        <div className="min-w-0 font-mono text-[12px] font-bold">
+                          <div className="truncate">
+                            {rule.column}
+                            {lossy && (
+                              <span
+                                className={`ml-1.5 text-[10.5px] font-sans font-semibold ${
+                                  isSel
+                                    ? 'text-amber-200'
+                                    : rule.allowLossy
+                                    ? 'text-amber-700'
+                                    : 'text-red-700'
+                                }`}
+                              >
+                                {rule.allowLossy ? '(lossy ok)' : '(confirm loss)'}
+                              </span>
+                            )}
+                          </div>
+                          {rule.renameTo?.trim() && rule.renameTo.trim() !== rule.column && (
+                            <div className={`text-[11px] font-semibold truncate ${isSel ? 'text-emerald-100' : 'text-[#047857]'}`}>
+                              → {rule.renameTo.trim()}
+                            </div>
+                          )}
                         </div>
-                      )}
+                        <span
+                          className={`text-[10.5px] font-sans font-semibold shrink-0 whitespace-nowrap ${
+                            isSel ? 'text-emerald-100' : 'text-[#047857]'
+                          }`}
+                        >
+                          {isSel ? 'Editing ✓' : 'Edit →'}
+                        </span>
+                      </button>
                     </td>
                     <td className="py-2 pr-2 font-mono text-[11px] text-slate-500">{rule.sourceType}</td>
                     <td className="py-2 pr-2">

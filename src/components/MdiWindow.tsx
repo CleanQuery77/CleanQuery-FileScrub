@@ -24,26 +24,31 @@ export const MdiWindow: React.FC<MdiWindowProps> = ({
       className="absolute inset-2 z-20 flex flex-col bg-white border-2 border-[#047857] rounded-md overflow-hidden shadow-2xl shadow-slate-950/35 ring-1 ring-[#10B981]/50"
     >
       {/* Maximized Child Form Title Bar (menu-only navigation; no minimize/restore/drag) */}
-      <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-b select-none shrink-0 bg-[#047857] text-white border-[#065f46]">
+      <div className="flex items-center justify-between gap-3 px-4 py-2 border-b select-none shrink-0 bg-[#047857] text-white border-[#065f46]">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-6 h-6 rounded-[3px] bg-white border border-white/70 overflow-hidden shrink-0 flex items-center justify-center p-0.5">
+          <div className="w-7 h-7 rounded-[4px] bg-white border border-white/80 overflow-hidden shrink-0 flex items-center justify-center p-0.5 shadow-sm">
             <img
-              src="/assets/aistudio/Logo_Square_-_Cropped-no-metadata_91eea6a4.jpg"
-              alt=""
+              src="/assets/aistudio/01_CleanQuery_Square_Vertical_Logo_300x300_f28bec0c.png"
+              alt="CleanQuery"
               className="w-full h-full object-contain"
             />
           </div>
           <h2 className="text-[16px] font-semibold tracking-tight truncate">{win.title}</h2>
         </div>
 
-        <button
-          type="button"
-          title="Close form"
-          onClick={() => onClose(win.id)}
-          className="p-1.5 rounded transition-colors hover:bg-red-600 text-emerald-50 hover:text-white border border-transparent hover:border-white/40"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-3 shrink-0">
+          <span className="hidden md:inline text-[11px] font-medium tracking-wide text-emerald-100/90">
+            CleanQuery · Clean Data. Clear Answers.
+          </span>
+          <button
+            type="button"
+            title="Close form"
+            onClick={() => onClose(win.id)}
+            className="p-1.5 rounded transition-colors hover:bg-red-600 text-emerald-50 hover:text-white border border-transparent hover:border-white/40"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* Persistent Active File Strip */}
@@ -77,6 +82,40 @@ export const MdiWindow: React.FC<MdiWindowProps> = ({
 
       {/* Maximized Scrollable Form Body (scaled via CSS vars from Engine Config) */}
       <div className="flex-1 overflow-auto p-6 bg-white mdi-form-body">{children}</div>
+
+      {/* Subtle Consistent Form Branding Footer */}
+      <div className="h-8 px-4 bg-[#f8fafc] border-t border-emerald-200/80 flex items-center justify-between gap-3 shrink-0 overflow-hidden">
+        <div className="flex items-center gap-2 min-w-0">
+          <img
+            src="/assets/aistudio/02_CleanQuery_LinkedIn_Profile_Logo_Square_300x300_bf7f0cbb.png"
+            alt="CleanQuery"
+            className="w-5 h-5 object-contain rounded-sm bg-white border border-slate-200 shrink-0"
+          />
+          <span className="text-[11px] font-semibold text-[#065f46] truncate">
+            CleanQuery-FileScrub
+          </span>
+          <span className="hidden sm:inline text-[11px] text-slate-400">·</span>
+          <span className="hidden sm:inline text-[11px] text-slate-500 truncate">
+            Clean Data. Clear Answers.
+          </span>
+        </div>
+        <div className="flex items-center gap-3 shrink-0">
+          <img
+            src="/assets/aistudio/07_CleanQuery_Icon_Only_Wide_Banner_1584x396_698cae6f.png"
+            alt=""
+            aria-hidden="true"
+            className="hidden md:block h-5 w-auto object-cover rounded-[2px] opacity-80"
+          />
+          <a
+            href="https://www.linkedin.com/company/cleanquery/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[11px] font-medium text-[#047857] hover:underline whitespace-nowrap"
+          >
+            LinkedIn
+          </a>
+        </div>
+      </div>
     </section>
   );
 };

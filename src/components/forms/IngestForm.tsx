@@ -154,11 +154,11 @@ export const IngestForm: React.FC<IngestFormProps> = ({
   return (
     <div className="space-y-5 text-[13px]">
       {/* CleanQuery-FileScrub Brand Banner */}
-      <div className="border border-slate-200 rounded-md overflow-hidden bg-white">
+      <div className="border border-[#10B981]/60 rounded-md overflow-hidden bg-[#06241d] shadow-xs">
         <img
-          src="/assets/aistudio/CleanQueryBanner_logo_left_-no-metadata_69a080be.jpg"
-          alt="CleanQuery-FileScrub"
-          className="w-full h-16 sm:h-[72px] object-cover object-left"
+          src="/assets/aistudio/03_CleanQuery_LinkedIn_Company_Cover_Banner_1128x191_5a2d19ed.png"
+          alt="CleanQuery — Clean Data. Clear Answers."
+          className="w-full h-20 sm:h-24 object-cover object-center"
         />
       </div>
 

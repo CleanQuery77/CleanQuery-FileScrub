@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Plus, Trash2, Sparkles } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Plus, Trash2, Sparkles } from 'lucide-react';
 import {
   CustomValidationRule,
   DedupPolicy,
@@ -115,14 +115,60 @@ export const PkChecksForm: React.FC<PkChecksFormProps> = ({
     setParamD('');
   };
 
+  const livePkStats = useMemo(() => {
+    if (!session || !session.isTextParsed || pkColumns.length === 0) return null;
+    const indices = pkColumns.map((col) => session.headers.indexOf(col)).filter((i) => i >= 0);
+    if (indices.length === 0) return null;
+    const counts = new Map<string, number>();
+    let nullKeyRows = 0;
+    for (const row of session.rows) {
+      const parts = indices.map((i) => (row[i] ?? '').trim());
+      if (parts.some((p) => p === '')) {
+        nullKeyRows++;
+        continue;
+      }
+      const key = parts.join(' || ');
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    let duplicateKeyGroups = 0;
+    let duplicateRowCount = 0;
+    for (const cnt of counts.values()) {
+      if (cnt > 1) {
+        duplicateKeyGroups++;
+        duplicateRowCount += cnt - 1;
+      }
+    }
+    return {
+      uniqueKeys: counts.size,
+      duplicateKeyGroups,
+      duplicateRowCount,
+      nullKeyRows,
+    };
+  }, [session, pkColumns]);
+
+  const activeDupCount = pkResult?.duplicateRowCount ?? livePkStats?.duplicateRowCount ?? 0;
+  const activeDupGroups = pkResult?.duplicateKeyGroups ?? livePkStats?.duplicateKeyGroups ?? 0;
+  const activeNullKeys = pkResult?.nullKeyRows ?? livePkStats?.nullKeyRows ?? 0;
+  const hasDuplicates = pkColumns.length > 0 && activeDupCount > 0;
+  const dupResolved = hasDuplicates && dedupPolicy !== 'none';
+
+  const DEDUP_OPTIONS: Array<{ value: DedupPolicy; title: string; desc: string }> = [
+    { value: 'none', title: 'Keep All Rows (Report Only)', desc: 'Leaves duplicates in the exported file and reports them.' },
+    { value: 'keep_first', title: 'Keep First Occurrence', desc: 'Keeps the earliest matching row; moves extras to quarantine.' },
+    { value: 'keep_last', title: 'Keep Last Occurrence', desc: 'Keeps the newest matching row; moves older ones to quarantine.' },
+    { value: 'quarantine_all_dups', title: 'Quarantine All Duplicates', desc: 'Removes every copy of duplicated keys for manual review.' },
+  ];
+
   return (
     <div className="space-y-6 text-[13px]">
-      {/* Composite Primary Key Check + Deduplication Policy */}
-      <div className="space-y-3">
+      {/* Simplified 2-Step Composite Primary Key & Deduplication Policy */}
+      <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="font-semibold text-[#065f46]">01. Composite Primary Key &amp; Deduplication Policy</h3>
-            <p className="text-[12px] text-slate-600 mt-0.5">Select key columns and choose how Export Cleaned handles duplicate keys.</p>
+            <p className="text-[12px] text-slate-600 mt-0.5">
+              Pick the column(s) that uniquely identify each row, check for duplicates, and choose how to handle them.
+            </p>
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -131,7 +177,7 @@ export const PkChecksForm: React.FC<PkChecksFormProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-emerald-200 bg-emerald-50/60 text-emerald-800 text-[12px] font-medium rounded-md hover:bg-emerald-100/70 whitespace-nowrap"
             >
               <Sparkles className="w-3.5 h-3.5 text-[#047857]" />
-              Propose Rules
+              Auto-Suggest Key &amp; Rules
             </button>
             <button
               type="button"
@@ -144,42 +190,126 @@ export const PkChecksForm: React.FC<PkChecksFormProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap gap-1.5">
-          {session.headers.map((col) => {
-            const active = pkColumns.includes(col);
-            return (
+        {/* Step A: Pick Key Columns */}
+        <div className="rounded-md border border-slate-200 bg-slate-50/60 p-3.5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[12px] font-semibold text-slate-800">
+              Step 1 — Select Primary Key column(s)
+              {pkColumns.length > 0 && (
+                <span className="ml-2 font-mono font-normal text-[#047857]">
+                  [{pkColumns.join(' + ')}]
+                </span>
+              )}
+            </span>
+            {pkColumns.length > 0 && (
               <button
-                key={col}
                 type="button"
-                onClick={() => togglePkCol(col)}
-                className={`px-2.5 py-1 text-[12px] font-mono rounded-md border transition-colors ${
-                  active
-                    ? 'bg-[#047857] text-white border-[#047857]'
-                    : 'bg-white text-slate-700 border-slate-200 hover:border-emerald-400'
-                }`}
+                onClick={() => onChangePkColumns([])}
+                className="text-[11.5px] text-slate-500 hover:text-red-700 underline"
               >
-                {col}
+                Clear selection
               </button>
-            );
-          })}
+            )}
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {session.headers.map((col) => {
+              const active = pkColumns.includes(col);
+              return (
+                <button
+                  key={col}
+                  type="button"
+                  onClick={() => togglePkCol(col)}
+                  className={`px-3 py-1.5 text-[12px] font-mono rounded-md border transition-colors ${
+                    active
+                      ? 'bg-[#047857] text-white border-[#065f46] shadow-xs font-semibold'
+                      : 'bg-white text-slate-700 border-slate-300 hover:border-[#047857] hover:bg-emerald-50'
+                  }`}
+                >
+                  {active ? `✓ ${col}` : col}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-[12px]">
-          <span className="text-slate-600 font-medium">Duplicate Key Action on Export:</span>
-          <select
-            value={dedupPolicy}
-            onChange={(e) => onChangeDedupPolicy(e.target.value as DedupPolicy)}
-            className="px-2.5 py-1 border border-slate-300 rounded-md bg-white text-slate-800"
-          >
-            <option value="none">Keep all rows (report only)</option>
-            <option value="keep_first">Keep first occurrence (quarantine extras)</option>
-            <option value="keep_last">Keep last occurrence (quarantine older)</option>
-            <option value="quarantine_all_dups">Quarantine all duplicate rows</option>
-          </select>
+        {/* Live Duplicate Warning / Status Banner */}
+        {pkColumns.length > 0 && (
+          hasDuplicates ? (
+            <div
+              role="alert"
+              className={`rounded-md border-2 p-3.5 flex items-start gap-3 ${
+                dupResolved
+                  ? 'bg-amber-50/70 border-amber-400 text-amber-950'
+                  : 'bg-red-50 border-red-400 text-red-950'
+              }`}
+            >
+              <AlertTriangle className={`w-5 h-5 shrink-0 mt-0.5 ${dupResolved ? 'text-amber-700' : 'text-red-600'}`} />
+              <div className="space-y-1 text-[12.5px]">
+                <div className="font-bold">
+                  Warning: Selected Primary Key has {activeDupCount.toLocaleString()} duplicate row(s) across {activeDupGroups.toLocaleString()} key group(s)
+                  {activeNullKeys > 0 ? ` (plus ${activeNullKeys.toLocaleString()} blank/null key row(s))` : ''}.
+                </div>
+                <p className="leading-snug">
+                  {dupResolved ? (
+                    <>
+                      Deduplication policy is set to <strong>{DEDUP_OPTIONS.find((o) => o.value === dedupPolicy)?.title}</strong> — duplicates will be handled automatically during export.
+                    </>
+                  ) : (
+                    <>
+                      Please select a <strong>Deduplication Policy</strong> in Step 2 below (for example, <em>Keep First Occurrence</em> or <em>Keep Last Occurrence</em>) to resolve these duplicates before exporting.
+                    </>
+                  )}
+                </p>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-md border border-emerald-300 bg-emerald-50/70 px-3.5 py-2.5 flex items-center gap-2.5 text-[12.5px] text-[#065f46]">
+              <CheckCircle2 className="w-4 h-4 text-[#047857] shrink-0" />
+              <span>
+                <strong>No duplicate keys found</strong> for <span className="font-mono">{pkColumns.join(' + ')}</span>
+                {activeNullKeys > 0 ? ` (${activeNullKeys.toLocaleString()} row(s) have a blank key value).` : ' — every non-blank key is unique.'}
+              </span>
+            </div>
+          )
+        )}
+
+        {/* Step B: Simple Deduplication Policy Cards */}
+        <div className="rounded-md border border-slate-200 bg-slate-50/60 p-3.5 space-y-2.5">
+          <div className="text-[12px] font-semibold text-slate-800">
+            Step 2 — Choose what to do if duplicate keys exist
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            {DEDUP_OPTIONS.map((opt) => {
+              const selected = dedupPolicy === opt.value;
+              const recommendHighlight = hasDuplicates && !dupResolved && opt.value !== 'none';
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => onChangeDedupPolicy(opt.value)}
+                  className={`text-left p-3 rounded-md border-2 transition-all ${
+                    selected
+                      ? 'bg-[#047857] border-[#065f46] text-white shadow-sm'
+                      : recommendHighlight
+                      ? 'bg-white border-amber-400 text-slate-900 hover:bg-amber-50'
+                      : 'bg-white border-slate-300 text-slate-800 hover:border-[#047857] hover:bg-emerald-50/60'
+                  }`}
+                >
+                  <div className="font-bold text-[12.5px] flex items-center justify-between gap-2">
+                    <span>{opt.title}</span>
+                    {selected && <span className="text-[11px] font-semibold">✓</span>}
+                  </div>
+                  <div className={`text-[11.5px] mt-1 leading-snug ${selected ? 'text-emerald-100' : 'text-slate-600'}`}>
+                    {opt.desc}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         {pkResult && (
-          <div className="border border-slate-200 rounded-md p-3.5 space-y-3 bg-slate-50/50">
+          <div className="border border-slate-200 rounded-md p-3.5 space-y-3 bg-white">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-[12px]">
               <div>
                 <div className="text-slate-500">Unique Keys</div>

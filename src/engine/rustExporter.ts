@@ -161,7 +161,7 @@ async function convertImageBufferToSquarePng(buf: ArrayBuffer, size = 512): Prom
   if (typeof document === 'undefined') {
     throw new Error('Canvas image conversion requires a browser DOM.');
   }
-  const blob = new Blob([buf], { type: 'image/jpeg' });
+  const blob = new Blob([buf], { type: 'image/png' });
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
@@ -183,7 +183,7 @@ async function convertImageBufferToSquarePng(buf: ArrayBuffer, size = 512): Prom
           ctx.drawImage(img, 0, 0, size, size);
           resolve();
         };
-        img.onerror = () => reject(new Error('Failed loading logo_square.jpg for PNG conversion.'));
+        img.onerror = () => reject(new Error('Failed loading logo_square.png for PNG conversion.'));
         img.src = url;
       });
     } finally {
@@ -396,10 +396,10 @@ export async function exportRustProjectZip(params: {
 
   // Bundle default CleanQuery branding assets directly into the pure Rust desktop crate
   const assetMap: Array<{ url: string; dest: string }> = [
-    { url: '/assets/aistudio/image_8c1f3dbe-no-metadata_ff3e983f.jpg', dest: 'crates/cleanquery-desktop/assets/mdi_bg.jpg' },
-    { url: '/assets/aistudio/CleanQueryBanner_logo_left_-no-metadata_69a080be.jpg', dest: 'crates/cleanquery-desktop/assets/banner.jpg' },
-    { url: '/assets/aistudio/CleanQuery-no-metadata_90e8bca9.png', dest: 'crates/cleanquery-desktop/assets/logo_horizontal.png' },
-    { url: '/assets/aistudio/Logo_Square_-_Cropped-no-metadata_91eea6a4.jpg', dest: 'crates/cleanquery-desktop/assets/logo_square.jpg' },
+    { url: '/assets/aistudio/04_CleanQuery_LinkedIn_Article_Header_1920x1080_0d7908ed.png', dest: 'crates/cleanquery-desktop/assets/mdi_bg.png' },
+    { url: '/assets/aistudio/03_CleanQuery_LinkedIn_Company_Cover_Banner_1128x191_5a2d19ed.png', dest: 'crates/cleanquery-desktop/assets/banner.png' },
+    { url: '/assets/aistudio/02_CleanQuery_LinkedIn_Profile_Logo_Square_300x300_bf7f0cbb.png', dest: 'crates/cleanquery-desktop/assets/logo_horizontal.png' },
+    { url: '/assets/aistudio/01_CleanQuery_Square_Vertical_Logo_300x300_f28bec0c.png', dest: 'crates/cleanquery-desktop/assets/logo_square.png' },
   ];
 
   let bundledAssetCount = 0;
@@ -412,7 +412,7 @@ export async function exportRustProjectZip(params: {
     root.file(asset.dest, buf);
     bundledAssetCount++;
 
-    if (asset.dest.endsWith('logo_square.jpg')) {
+    if (asset.dest.endsWith('logo_square.png')) {
       const iconPngBuf = await convertImageBufferToSquarePng(buf, 512);
       root.file('crates/cleanquery-desktop/assets/icon.png', iconPngBuf);
       bundledAssetCount++;
@@ -429,10 +429,10 @@ export async function exportRustProjectZip(params: {
       'To update branding as a developer in RustRover, replace any file below',
       'and rebuild with `cargo run --release` or `cargo build --release`:',
       '',
-      '  mdi_bg.jpg          -> Parent MDI workspace background',
-      '  banner.jpg          -> About CleanQuery-FileScrub & About Us hero banner',
-      '  logo_horizontal.png -> Top menu bar brand logo',
-      '  logo_square.jpg     -> Window/taskbar icon and About logo mark',
+      '  mdi_bg.png          -> Parent MDI workspace background (1920x1080)',
+      '  banner.png          -> Cover banner for Ingest & About forms',
+      '  logo_horizontal.png -> CleanQuery profile/footer logo mark',
+      '  logo_square.png     -> Window/taskbar icon, top bar, and About logo mark',
       '  icon.png            -> 512x512 PNG installer/bundle icon for cargo-packager',
     ].join('\n')
   );

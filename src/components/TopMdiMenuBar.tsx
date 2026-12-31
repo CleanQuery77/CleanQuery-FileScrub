@@ -68,19 +68,24 @@ export const TopMdiMenuBar: React.FC<TopMdiMenuBarProps> = ({
         <button
           type="button"
           onClick={() => runAndClose(() => onSelectTopView('workbench'))}
-          className="flex items-center gap-2 shrink-0 cursor-pointer group"
+          className="flex items-center gap-2.5 shrink-0 cursor-pointer group"
           aria-label="CleanQuery-FileScrub Home"
         >
-          <div className="h-9 px-2 bg-white rounded-md border border-[#10B981] flex items-center justify-center shadow-sm overflow-hidden">
+          <div className="h-9 w-9 p-0.5 bg-white rounded-md border border-[#10B981] flex items-center justify-center shadow-sm overflow-hidden shrink-0">
             <img
               src={logoUrl}
               alt="CleanQuery"
-              className="h-6 w-auto max-w-[114px] object-contain"
+              className="h-full w-full object-contain"
             />
           </div>
-          <span className="hidden 2xl:inline text-[13.5px] font-bold tracking-tight text-emerald-100 group-hover:text-white">
-            FileScrub
-          </span>
+          <div className="flex flex-col leading-none text-left">
+            <span className="text-[14px] font-bold tracking-tight text-white group-hover:text-emerald-100">
+              CleanQuery
+            </span>
+            <span className="text-[10.5px] font-semibold tracking-wide text-emerald-200/95">
+              FileScrub
+            </span>
+          </div>
         </button>
 
         <nav className="flex flex-wrap items-center gap-0.5" aria-label="Primary MDI Menu">

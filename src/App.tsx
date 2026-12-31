@@ -58,7 +58,7 @@ import { ArchitectureView } from './components/views/ArchitectureView';
 import { FormatsView } from './components/views/FormatsView';
 import { StackAndRisksView } from './components/views/StackAndRisksView';
 
-const MDI_BG_URL = '/assets/aistudio/image_8c1f3dbe-no-metadata_ff3e983f.jpg';
+const MDI_BG_URL = '/assets/aistudio/04_CleanQuery_LinkedIn_Article_Header_1920x1080_0d7908ed.png';
 
 const INITIAL_WINDOWS: Record<FormId, Omit<MdiWindowState, 'zIndex'>> = {
   ingest: { id: 'ingest', title: 'Ingest & Queue', shortTitle: 'Ingest', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: true },
@@ -1060,9 +1060,9 @@ export default function App() {
       <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-6">
         <div className="w-full max-w-xl bg-white rounded-md border border-slate-200 overflow-hidden shadow-lg">
           <img
-            src="/assets/aistudio/image_8c1f3dbe-no-metadata_ff3e983f.jpg"
+            src="/assets/aistudio/04_CleanQuery_LinkedIn_Article_Header_1920x1080_0d7908ed.png"
             alt="CleanQuery-FileScrub"
-            className="w-full h-36 object-cover"
+            className="w-full h-44 object-cover object-center"
           />
           <div className="p-6 text-center space-y-3">
             <h1 className="text-[20px] font-bold text-slate-900">CleanQuery-FileScrub Closed</h1>
@@ -1166,7 +1166,7 @@ export default function App() {
       <TopMdiMenuBar
         topView={topView}
         auditCount={auditEvents.length}
-        logoUrl="/assets/aistudio/CleanQuery-no-metadata_90e8bca9.png"
+        logoUrl="/assets/aistudio/01_CleanQuery_Square_Vertical_Logo_300x300_f28bec0c.png"
         exportingRust={exportingRust}
         onSelectTopView={setTopView}
         onOpenForm={(id) => openForm(id)}

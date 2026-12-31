@@ -69,7 +69,7 @@ use app::CleanQueryApp;
 use eframe::egui;
 
 fn load_window_icon() -> Option<egui::IconData> {
-    let bytes = include_bytes!("../assets/logo_square.jpg");
+    let bytes = include_bytes!("../assets/logo_square.png");
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let (width, height) = img.dimensions();
     Some(egui::IconData {
@@ -148,10 +148,10 @@ const SLATE_BORDER: Color32 = Color32::from_rgb(203, 213, 225);
 
 // Developer-managed branding assets compiled straight into the executable.
 // Replace files inside crates/cleanquery-desktop/assets/ in RustRover and rebuild.
-const EMBEDDED_MDI_BG: &[u8] = include_bytes!("../assets/mdi_bg.jpg");
-const EMBEDDED_BANNER: &[u8] = include_bytes!("../assets/banner.jpg");
+const EMBEDDED_MDI_BG: &[u8] = include_bytes!("../assets/mdi_bg.png");
+const EMBEDDED_BANNER: &[u8] = include_bytes!("../assets/banner.png");
 const EMBEDDED_LOGO_HORIZONTAL: &[u8] = include_bytes!("../assets/logo_horizontal.png");
-const EMBEDDED_LOGO_SQUARE: &[u8] = include_bytes!("../assets/logo_square.jpg");
+const EMBEDDED_LOGO_SQUARE: &[u8] = include_bytes!("../assets/logo_square.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FormKind {
@@ -1626,35 +1626,91 @@ impl CleanQueryApp {
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(RichText::new("01. Composite Primary Key & Deduplication Policy").strong().color(EMERALD_DARK).size(fs + 2.0));
+            ui.label(RichText::new("Step 1: Pick column(s) that uniquely identify each row.  Step 2: Choose how to handle duplicates if any are found.").color(SLATE_MUTED));
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                for col in &headers {
-                    let active = self.pk_columns.contains(col);
-                    let btn = if active { primary_button(col, scale) } else { secondary_button(col, scale) };
-                    if ui.add(btn).clicked() {
-                        if active {
-                            self.pk_columns.retain(|c| c != col);
-                        } else {
-                            self.pk_columns.push(col.clone());
+            egui::Frame::none()
+                .fill(Color32::from_rgb(248, 250, 252))
+                .stroke(Stroke::new(1.0, SLATE_BORDER))
+                .rounding(Rounding::same(5.0))
+                .inner_margin(egui::Margin::same(10.0))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Step 1 — Select Primary Key Column(s)").strong().color(SLATE_TEXT));
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for col in &headers {
+                            let active = self.pk_columns.contains(col);
+                            let label = if active { format!("* {col}") } else { col.clone() };
+                            let btn = if active { primary_button(&label, scale) } else { secondary_button(&label, scale) };
+                            if ui.add(btn).clicked() {
+                                if active {
+                                    self.pk_columns.retain(|c| c != col);
+                                } else {
+                                    self.pk_columns.push(col.clone());
+                                }
+                                dirty = true;
+                            }
                         }
-                        dirty = true;
-                    }
+                    });
+                });
+
+            let live_pk = if !self.pk_columns.is_empty() {
+                self.dataset.as_ref().map(|ds| run_pk_check(ds, &self.pk_columns))
+            } else {
+                None
+            };
+            if let Some(ref res) = live_pk {
+                ui.add_space(8.0);
+                if res.duplicate_row_count > 0 {
+                    let resolved = self.dedup_policy != DedupPolicy::None;
+                    egui::Frame::none()
+                        .fill(if resolved { AMBER_BG } else { Color32::from_rgb(254, 242, 242) })
+                        .stroke(Stroke::new(1.6, if resolved { AMBER_TEXT } else { RED_TEXT }))
+                        .rounding(Rounding::same(5.0))
+                        .inner_margin(egui::Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Warning: Selected Primary Key has {} duplicate row(s) across {} key group(s).",
+                                    res.duplicate_row_count, res.duplicate_key_groups
+                                ))
+                                .strong()
+                                .color(if resolved { AMBER_TEXT } else { RED_DARK }),
+                            );
+                            if resolved {
+                                ui.label(format!(
+                                    "Deduplication policy is set to {:?} — duplicates will be handled on export.",
+                                    self.dedup_policy
+                                ));
+                            } else {
+                                ui.label("Please select a Deduplication Policy in Step 2 below (for example KeepFirst or KeepLast) to resolve duplicates.");
+                            }
+                        });
+                } else {
+                    egui::Frame::none()
+                        .fill(EMERALD_SOFT)
+                        .stroke(Stroke::new(1.0, EMERALD_LIGHT_BORDER))
+                        .rounding(Rounding::same(5.0))
+                        .inner_margin(egui::Margin::same(8.0))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("No duplicate keys found for the selected Primary Key.").strong().color(EMERALD_DARK));
+                        });
                 }
-            });
-            ui.add_space(10.0);
+            }
+
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label("Dedup Policy:");
+                ui.label(RichText::new("Step 2 — Deduplication Policy:").strong().color(SLATE_TEXT));
                 egui::ComboBox::from_id_salt("dedup_combo")
                     .selected_text(format!("{:?}", self.dedup_policy))
                     .width(220.0)
                     .show_ui(ui, |ui| {
-                        for p in [
-                            DedupPolicy::None,
-                            DedupPolicy::KeepFirst,
-                            DedupPolicy::KeepLast,
-                            DedupPolicy::QuarantineAllDups,
+                        for (p, label) in [
+                            (DedupPolicy::None, "Keep all rows (report only)"),
+                            (DedupPolicy::KeepFirst, "Keep first occurrence"),
+                            (DedupPolicy::KeepLast, "Keep last occurrence"),
+                            (DedupPolicy::QuarantineAllDups, "Quarantine all duplicates"),
                         ] {
-                            if ui.selectable_value(&mut self.dedup_policy, p, format!("{p:?}")).changed() {
+                            if ui.selectable_value(&mut self.dedup_policy, p, label).changed() {
                                 dirty = true;
                             }
                         }
@@ -1963,9 +2019,11 @@ impl CleanQueryApp {
             });
         ui.add_space(10.0);
 
+        ui.label(RichText::new("Tip: Click any Column button below to open its rename, default value, formatting, and live preview options.").color(EMERALD_DARK));
+        ui.add_space(4.0);
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("cast_grid").striped(true).spacing([18.0, 10.0]).show(ui, |ui| {
-                ui.label(RichText::new("Column").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Column (Click to Edit)").strong().color(EMERALD_DARK));
                 ui.label(RichText::new("Detected").strong().color(EMERALD_DARK));
                 ui.label(RichText::new("Target Type").strong().color(EMERALD_DARK));
                 ui.label(RichText::new("On Failure").strong().color(EMERALD_DARK));
@@ -1975,12 +2033,22 @@ impl CleanQueryApp {
                 ui.end_row();
 
                 for (i, rule) in self.cast_rules.iter_mut().enumerate() {
+                    let is_sel = self.selected_cast_col_idx == i;
                     let display_col = if !rule.rename_to.trim().is_empty() && rule.rename_to.trim() != rule.column {
-                        format!("{} -> {}", rule.column, rule.rename_to.trim())
+                        format!("{} -> {} ({})", rule.column, rule.rename_to.trim(), if is_sel { "Editing" } else { "Edit" })
                     } else {
-                        rule.column.clone()
+                        format!("{} ({})", rule.column, if is_sel { "Editing" } else { "Edit" })
                     };
-                    if ui.selectable_label(self.selected_cast_col_idx == i, display_col).clicked() {
+                    let col_btn = egui::Button::new(
+                        RichText::new(display_col)
+                            .strong()
+                            .color(if is_sel { Color32::WHITE } else { EMERALD_DARK }),
+                    )
+                    .fill(if is_sel { EMERALD_PRIMARY } else { Color32::WHITE })
+                    .stroke(Stroke::new(1.5, if is_sel { EMERALD_DARK } else { EMERALD_ACCENT }))
+                    .rounding(Rounding::same(5.0))
+                    .min_size(Vec2::new(150.0, 30.0));
+                    if ui.add(col_btn).clicked() {
                         self.selected_cast_col_idx = i;
                     }
                     ui.monospace(format!("{:?}", rule.source_type));
@@ -2617,7 +2685,7 @@ impl CleanQueryApp {
             if let Some(tex) = &self.branding.banner {
                 let avail_w = ui.available_width().min(980.0);
                 let aspect = tex.size_vec2().x / tex.size_vec2().y.max(1.0);
-                let h = (avail_w / aspect).min(180.0);
+                let h = (avail_w / aspect).min(170.0);
                 egui::Frame::none()
                     .stroke(Stroke::new(1.5, EMERALD_ACCENT))
                     .rounding(Rounding::same(6.0))
@@ -2641,28 +2709,33 @@ impl CleanQueryApp {
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new("CleanQuery-FileScrub").strong().size(fs + 8.0).color(EMERALD_PRIMARY));
-                    ui.label(RichText::new("Version 0.1.0 · Pure Rust Native Windows MDI Workbench").strong().color(SLATE_TEXT));
-                    ui.label(
-                        RichText::new("Built with eframe / egui / rfd — zero Node.js, WebView, or JavaScript runtime.")
-                            .color(SLATE_MUTED),
-                    );
-                    ui.label(
-                        RichText::new("Config-Governed · Tamper-Evident SHA-256 Hash-Chain Audited")
-                            .color(EMERALD_DARK),
-                    );
+                    ui.label(RichText::new("Clean Data. Clear Answers. — File Quality & Standardization Workbench (v0.1.0)").strong().color(SLATE_TEXT));
+                    ui.label("Helps business teams and analysts turn messy files into clean, trusted deliverables in a few simple guided steps.");
+                    ui.label(RichText::new("Original-File Safe · Reusable Templates · Audit-Ready SHA-256 Trails").color(EMERALD_DARK));
                 });
             });
 
-            ui.add_space(18.0);
-            ui.separator();
-            ui.add_space(12.0);
-            ui.label(RichText::new("Core Capabilities").strong().color(EMERALD_DARK).size(fs + 2.0));
-            ui.add_space(6.0);
-            ui.label("• Single-file read & profiling with magic-byte sniffing and SHA-256 fingerprinting.");
-            ui.label("• Composite Primary Key checks, deduplication policies, and custom validation rules.");
-            ui.label("• Lossy-safe type casting with explicit approval reasons and live 6-row preview.");
-            ui.label("• Atomic temp-file + fsync + rename exports with manifest sidecars and quarantine CSV.");
-            ui.label("• Tamper-evident append-only audit logs with rolling SHA-256 hash-chain verification.");
+            ui.add_space(16.0);
+            egui::Grid::new("about_app_table").striped(true).spacing([18.0, 10.0]).show(ui, |ui| {
+                ui.label(RichText::new("Feature Area").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("For Business Users (Simple)").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("For Technical Teams").strong().color(EMERALD_DARK));
+                ui.end_row();
+                for (area, biz, tech) in [
+                    ("Guided File Loading", "Open files safely while protecting originals.", "Magic-byte sniffing, chunked reads, read-only lock, SHA-256."),
+                    ("File Checkups", "Spot blank columns, extra spaces, and sensitive fields early.", "Encoding/BOM/CRLF, ragged-row, and PII regex scanning."),
+                    ("Duplicate & Rules", "Catch duplicate IDs and pick simple rules to handle them.", "Composite PK, dedup policies, regex/conditional/compare rules."),
+                    ("Easy Column Cleanup", "Click any column to rename, fill blanks, and format types.", "rename_to mapping, typed defaults, lossy-cast approvals."),
+                    ("Reusable Templates", "Save rules once and reuse every week or month.", "Versioned JSON templates stored in Templates Dir."),
+                    ("Clean Exports", "Export to Excel (auto-split), CSV, JSON, and analytics formats.", "Atomic .tmp+fsync+rename, quarantine CSV, manifest sidecar."),
+                    ("Built-In Audit Proof", "Share a clear run report and verified history.", "Append-only NDJSON/.log with PII masking & SHA-256 chain."),
+                ] {
+                    ui.label(RichText::new(area).strong().color(EMERALD_DARK));
+                    ui.label(biz);
+                    ui.label(tech);
+                    ui.end_row();
+                }
+            });
         });
     }
 
@@ -2683,7 +2756,7 @@ impl CleanQueryApp {
             }
 
             ui.horizontal(|ui| {
-                if let Some(tex) = &self.branding.logo_square {
+                if let Some(tex) = &self.branding.logo_horizontal {
                     egui::Frame::none()
                         .fill(Color32::WHITE)
                         .stroke(Stroke::new(2.0, EMERALD_PRIMARY))
@@ -2695,28 +2768,26 @@ impl CleanQueryApp {
                 }
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("About Us").strong().size(fs + 8.0).color(EMERALD_PRIMARY));
-                    ui.label(RichText::new("CleanQuery-FileScrub Engineering Team").strong().color(SLATE_TEXT));
-                    ui.label(
-                        RichText::new("Reliable, auditable, local-first data quality tooling built for Windows enterprises.")
-                            .color(SLATE_MUTED),
-                    );
+                    ui.label(RichText::new("About CleanQuery").strong().size(fs + 8.0).color(EMERALD_PRIMARY));
+                    ui.label(RichText::new("Clean Data. Clear Answers.").strong().color(SLATE_TEXT));
+                    ui.label("Practical, dependable data-quality software built for everyday business teams and data professionals.");
+                    ui.add_space(4.0);
+                    ui.hyperlink_to("Follow us on LinkedIn (linkedin.com/company/cleanquery)", "https://www.linkedin.com/company/cleanquery/");
+                    ui.label("Contact: cleanquery77@protonmail.com");
                 });
             });
 
-            ui.add_space(18.0);
-            ui.separator();
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             egui::Frame::none()
                 .fill(EMERALD_SOFT)
                 .stroke(Stroke::new(1.0, EMERALD_LIGHT_BORDER))
                 .rounding(Rounding::same(6.0))
-                .inner_margin(egui::Margin::same(16.0))
+                .inner_margin(egui::Margin::same(14.0))
                 .show(ui, |ui| {
                     ui.label(RichText::new("Our Mission").strong().color(EMERALD_DARK).size(fs + 2.0));
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     ui.label(
-                        "CleanQuery-FileScrub empowers analysts and data engineers to inspect, validate, standardize, and export critical datasets locally — with full schema governance, explicit lossy-cast approvals, and verifiable SHA-256 audit trails.",
+                        "Great decisions start with trustworthy data. CleanQuery builds straightforward, reliable tools that help organizations clean data quickly, catch mistakes early, and document every step with confidence.",
                     );
                 });
         });
@@ -2724,15 +2795,14 @@ impl CleanQueryApp {
 
     fn render_about_architecture_body(&self, ui: &mut egui::Ui) {
         let fs = self.config.ui_font_size;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(RichText::new("Product Architecture").strong().size(fs + 6.0).color(EMERALD_PRIMARY));
             ui.label(
-                RichText::new("CleanQuery-FileScrub uses a modular 7-crate pure-Rust workspace with strict RAM caps, read-only sources, and SHA-256 hash-chain auditing.")
+                RichText::new("Six clear, dependable stages process every file safely from read-only input to verified output and audit receipt.")
                     .color(SLATE_MUTED),
             );
             ui.add_space(12.0);
 
-            // Visual Architecture Flow Diagram painted natively with egui::Painter
             let diagram_w = ui.available_width().max(760.0);
             let diagram_h = 250.0;
             let (rect, _) = ui.allocate_exact_size(Vec2::new(diagram_w, diagram_h), egui::Sense::hover());
@@ -2801,29 +2871,29 @@ impl CleanQueryApp {
             );
 
             ui.add_space(16.0);
-            let layers = [
-                ("cleanquery-core", "Shared domain types, ErrorCode taxonomy, TypeCastRule (with rename_to & fill_blanks), RuleTemplate, and panic hook."),
-                ("cleanquery-config", "Loads/validates cleanquery-filescrub.toml including RAM cap, templates_dir, audit_dir, spill_dir, quarantine_dir, and UI scaling."),
-                ("cleanquery-formats", "Magic-byte sniffing, streaming readers & writers (CSV, JSON/JSONL, XML, FWF, Parquet, Excel auto-split, Avro, ORC, Arrow, SQLite, Delta, Iceberg)."),
-                ("cleanquery-rules", "PK uniqueness checks, deduplication, custom validation rules, whitespace cleaning, typed blank-row defaults, and chunked progress casting."),
-                ("cleanquery-engine", "Pipeline orchestration, cached transform reuse, renamed header mapping, atomic temp-file + fsync + rename exports, manifest & quarantine."),
-                ("cleanquery-audit", "Append-only NDJSON / .log sink with PII masking and rolling SHA-256 hash-chain tamper verification."),
-                ("cleanquery-desktop / cleanquery-cli", "Pure-Rust Windows MDI workbench (eframe/egui) and headless CLI sharing the exact same engine crates."),
-            ];
-            for (name, desc) in layers {
-                egui::Frame::none()
-                    .fill(Color32::WHITE)
-                    .stroke(Stroke::new(1.0, SLATE_BORDER))
-                    .rounding(Rounding::same(5.0))
-                    .inner_margin(egui::Margin::same(10.0))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(name).strong().monospace().color(EMERALD_DARK));
-                            ui.label(desc);
-                        });
-                    });
-                ui.add_space(4.0);
-            }
+            ui.label(RichText::new("System Layers & Components").strong().color(EMERALD_DARK).size(fs + 2.0));
+            ui.add_space(6.0);
+            egui::Grid::new("arch_layers_table").striped(true).spacing([18.0, 10.0]).show(ui, |ui| {
+                ui.label(RichText::new("Stage / Layer").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Plain-English Role").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Rust Component").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Technical Details").strong().color(EMERALD_DARK));
+                ui.end_row();
+                for (stage, plain, comp, tech) in [
+                    ("1. Input Files", "Opens original files read-only so source data stays untouched.", "Local Disk / Network", "13 supported formats including CSV, Parquet, JSONL, Excel, Delta, Iceberg, SQLite."),
+                    ("2. Ingest & Profile", "Reads in chunks, detects file type, and fingerprints the file.", "cleanquery-formats", "Magic-byte sniffing, encoding/BOM checks, chunked progress, SHA-256."),
+                    ("3. Rules & Config", "Applies reusable settings, folder paths, and saved templates.", "cleanquery-config", "cleanquery-filescrub.toml validation (RAM cap, threads, templates_dir, UI scale)."),
+                    ("4. Check & Clean", "Finds duplicates, runs rules, renames columns, casts types.", "cleanquery-rules", "PK dedup, regex/range/enum/compare rules, rename_to, typed blank defaults."),
+                    ("5. Safe Export", "Saves finished output safely plus rejected rows and receipt.", "cleanquery-engine", "Atomic .tmp + fsync + rename, auto-split Excel, quarantine CSV, manifest."),
+                    ("6. Audit & Shell", "Records tamper-evident history inside a visual MDI desktop.", "cleanquery-audit / desktop", "Append-only NDJSON/.log, PII masking, SHA-256 hash chain, eframe/egui."),
+                ] {
+                    ui.label(RichText::new(stage).strong().color(EMERALD_DARK));
+                    ui.label(plain);
+                    ui.monospace(comp);
+                    ui.label(tech);
+                    ui.end_row();
+                }
+            });
         });
     }
 
@@ -2831,73 +2901,108 @@ impl CleanQueryApp {
         let fs = self.config.ui_font_size;
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(RichText::new("Supported File Types").strong().size(fs + 6.0).color(EMERALD_PRIMARY));
-            ui.label(RichText::new("Plain-English summary of every format supported by CleanQuery-FileScrub.").color(SLATE_MUTED));
+            ui.label(RichText::new("Simple tabular guide to every format supported by CleanQuery-FileScrub.").color(SLATE_MUTED));
             ui.add_space(10.0);
 
-            let formats = [
-                ("Apache Parquet (.parquet, .pq)", "Columnar", "Compressed binary analytics format. Reads only needed columns; ideal for multi-GB files.", "5 GB Ready: Yes"),
-                ("CSV / Delimited (.csv, .tsv, .psv)", "Row / Text", "Plain-text tabular file separated by commas, tabs, or pipes. Universally supported.", "5 GB Ready: Yes"),
-                ("JSON / JSONL (.json, .jsonl, .ndjson)", "Row / Text", "Key-value records. JSONL puts one record per line for safe constant-memory streaming.", "5 GB Ready: Caveats"),
-                ("Microsoft Excel (.xlsx, .xlsm, .xlsb)", "Spreadsheet", "ZIP archive of XML sheets. Exports >1,048,575 rows auto-split into Data_1, Data_2, ...", "5 GB Ready: Auto-split"),
-                ("Delta Lake (_delta_log)", "Lakehouse", "Directory-based Parquet table with ACID transaction log for versioned snapshots.", "5 GB Ready: Yes"),
-                ("Apache Iceberg (metadata.json)", "Lakehouse", "Open Parquet table format supporting schema evolution and time-travel snapshots.", "5 GB Ready: Yes"),
-                ("Apache Avro (.avro)", "Columnar", "Row-oriented binary container with embedded schema; popular for Kafka/event interchange.", "5 GB Ready: Yes"),
-                ("Apache ORC (.orc)", "Columnar", "Stripe-based columnar format common in Hive/Spark analytical pipelines.", "5 GB Ready: Yes"),
-                ("XML (.xml)", "Row / Text", "Tag-based hierarchical text format used in banking, healthcare, and ERP feeds.", "5 GB Ready: Caveats"),
-                ("Feather / Arrow IPC (.feather, .arrow)", "Columnar", "Zero-copy binary columnar format for ultra-fast local caching and tool handoffs.", "5 GB Ready: Yes"),
-                ("Compressed Streams (.gz, .zst, .bz2)", "Row / Text", "Gzip/Zstd/Bzip2 compressed text streams decompressed on the fly without temp extraction.", "5 GB Ready: Yes"),
-                ("Fixed-Width Flat File (.dat, .fwf)", "Row / Text", "Mainframe/banking file with exact character/byte column widths defined in a template.", "5 GB Ready: Yes"),
-                ("SQLite Database (.sqlite, .db)", "Embedded DB", "Self-contained single-file SQL database for typed, queryable offline handoffs.", "5 GB Ready: Yes"),
-            ];
-            for (name, cat, desc, readiness) in formats {
-                egui::Frame::none()
-                    .fill(Color32::WHITE)
-                    .stroke(Stroke::new(1.0, SLATE_BORDER))
-                    .rounding(Rounding::same(5.0))
-                    .inner_margin(egui::Margin::same(10.0))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(name).strong().color(EMERALD_DARK));
-                            ui.label(RichText::new(format!("[{cat}]")).small().color(SLATE_MUTED));
-                            ui.label(RichText::new(readiness).small().strong().color(EMERALD_PRIMARY));
-                        });
-                        ui.label(desc);
-                    });
-                ui.add_space(4.0);
-            }
+            egui::Grid::new("file_types_table").striped(true).spacing([16.0, 10.0]).show(ui, |ui| {
+                ui.label(RichText::new("Format & Extensions").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Category").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("What It Is (Simple)").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("Best Used For").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("5 GB Ready").strong().color(EMERALD_DARK));
+                ui.end_row();
+
+                for (name, cat, simple, best, ready) in [
+                    ("Apache Parquet (.parquet, .pq)", "Columnar", "Compact column-based file for fast analytics.", "Warehouses, Power BI, Spark, Snowflake.", "Yes"),
+                    ("CSV / Delimited (.csv, .tsv, .psv)", "Row / Text", "Plain-text table separated by commas, tabs, or pipes.", "Vendor drops, Excel imports, daily sharing.", "Yes"),
+                    ("JSON / JSONL (.json, .jsonl, .ndjson)", "Row / Text", "Labeled text records; JSONL puts one per line.", "APIs, app exports, automated feeds.", "Caveats"),
+                    ("Microsoft Excel (.xlsx, .xlsm, .xlsb)", "Spreadsheet", "Standard workbook with tabs, rows, and columns.", "Executive reports and Finance sign-offs.", "Auto-split"),
+                    ("Delta Lake (_delta_log)", "Lakehouse", "Parquet table folder with built-in change log.", "Databricks & enterprise data lakes.", "Yes"),
+                    ("Apache Iceberg (metadata.json)", "Lakehouse", "Open table format with snapshots and schema history.", "Snowflake, Trino, Spark lakehouses.", "Yes"),
+                    ("Apache Avro (.avro)", "Columnar", "Binary file carrying its column schema in header.", "Kafka streams and reliable system handoffs.", "Yes"),
+                    ("Apache ORC (.orc)", "Columnar", "Compressed stripe-based analytics file.", "Hive/Spark and large historical archives.", "Yes"),
+                    ("XML (.xml)", "Row / Text", "Tag-based hierarchical text format.", "Banking, healthcare, ERP feeds.", "Caveats"),
+                    ("Feather / Arrow IPC (.feather, .arrow)", "Columnar", "Ultra-fast binary table for local caching.", "High-speed analytics handoffs.", "Yes"),
+                    ("Compressed Streams (.gz, .zst, .bz2)", "Row / Text", "Compressed text wrappers read on the fly.", "Sending or archiving huge flat files.", "Yes"),
+                    ("Fixed-Width Flat File (.dat, .fwf)", "Row / Text", "Text file with exact character positions per column.", "Mainframe, payroll, and bank extracts.", "Yes"),
+                    ("SQLite Database (.sqlite, .db)", "Embedded DB", "Complete searchable database in one file.", "Portable SQL-queryable analyst handoffs.", "Yes"),
+                ] {
+                    ui.label(RichText::new(name).strong().color(EMERALD_DARK));
+                    ui.label(cat);
+                    ui.label(simple);
+                    ui.label(best);
+                    ui.label(RichText::new(ready).strong().color(EMERALD_PRIMARY));
+                    ui.end_row();
+                }
+            });
         });
     }
 
     fn render_about_help_body(&self, ui: &mut egui::Ui) {
         let fs = self.config.ui_font_size;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(RichText::new("Screen Help Guide").strong().size(fs + 6.0).color(EMERALD_PRIMARY));
-            ui.label(RichText::new("Quick guide to every screen — what it is and what it is used for.").color(SLATE_MUTED));
+            ui.label(RichText::new("One quick-reference table for each screen—simple words for every menu item and control.").color(SLATE_MUTED));
             ui.add_space(10.0);
 
-            let screens = [
-                ("File -> Ingest & Queue", "Load a dataset after picking Use Existing, Create New Template, or No Template. Streams smoothly with SHA-256 verification."),
-                ("File -> File Health Check", "Pre-flight diagnostics for encoding, BOM, ragged rows, duplicate headers, binary corruption, and suspected PII columns."),
-                ("File -> File Summary & Column Profile", "Statistical column breakdown (inferred types, nulls, distincts, min/max, whitespace) and sample rows."),
-                ("Validation -> Primary Key & Custom Checks", "Define composite PK columns, dedup policies, and custom business rules (Not Null, Regex, Min/Max, Enum, Length, Compare)."),
-                ("Validation -> Schema & Type Casting", "Rename columns (auto-synced to templates & exports), convert types safely, fill blank rows with type-validated defaults, clean spaces, preview rows, and run chunked casting with ETA."),
-                ("Output -> Export Cleaned File", "Export clean data to any supported format using renamed headers, auto-split large Excel exports, plus quarantine CSV & manifest sidecar."),
-                ("Output -> Overall Run Report", "Compliance scorecard summarizing hashes, health checks, PK duplicates, rule pass/fail counts, lossy approvals, and output artifacts."),
-                ("Governance -> Audit Log Viewer", "Tamper-evident chronological activity log with PII masking and rolling SHA-256 hash-chain verification."),
-                ("Governance -> Engine Config", "Configure RAM cap, threads, yield, Templates Dir, Audit Dir, Spill Dir, Quarantine Dir, enforcement policies, and UI font/button scaling."),
-                ("About -> Architecture / File Types / Help", "View product architecture diagram, plain-English supported file format guide, and this screen-by-screen reference."),
+            let sections: &[(&str, &str, &[(&str, &str, &str)])] = &[
+                ("help_ingest", "File -> Ingest & Queue", &[
+                    ("Use Existing / Create New / No Template", "Choose whether to reuse saved rules, save new ones, or do a quick one-time run.", "Pick a mode first to unlock file loading."),
+                    ("Open File / Progress Bar", "Loads your dataset safely in chunks with bold live progress and SHA-256.", "Wait for 100% before moving to Validation."),
+                ]),
+                ("help_health", "File -> File Health Check", &[
+                    ("Encoding, Structure & PII Checks", "Checks file health, ragged rows, duplicate headers, and sensitive PII fields.", "Fix any FAIL status before exporting."),
+                ]),
+                ("help_summary", "File -> File Summary & Column Profile", &[
+                    ("Column Profile & Sample Rows", "Shows detected types, blanks, unique counts, min/max values, and real rows.", "Spot messy data before setting cast rules."),
+                ]),
+                ("help_pk", "Validation -> Primary Key & Custom Checks", &[
+                    ("Step 1 — Select Primary Key", "Pick column(s) that uniquely identify each row.", "Live warning appears automatically if duplicates exist."),
+                    ("Step 2 — Deduplication Policy", "Choose keep first, keep last, quarantine all, or report only.", "Resolves duplicate keys cleanly on export."),
+                    ("Custom Validation Rules", "Add Not Null, Regex, Range, Enum, Length, Conditional, or Compare rules.", "Click Run Rules for pass/fail counts."),
+                ]),
+                ("help_schema", "Validation -> Schema & Type Casting", &[
+                    ("Column Name Button (Click to Edit)", "Opens rename, default value, formatting, and preview options.", "Solid green highlight marks the selected column."),
+                    ("Rename Column to", "Changes column header in your template and all exported files.", "Click Reset to restore original name."),
+                    ("Fill Blanks & Apply Rules", "Fills blanks with type-checked defaults and runs chunked casting with ETA.", "Click Apply Rules to Data to cache results."),
+                ]),
+                ("help_export", "Output -> Export Cleaned File", &[
+                    ("Format Selector & Export", "Saves clean output (renamed headers, auto-split Excel), quarantine CSV, and manifest.", "Original source files are never changed."),
+                ]),
+                ("help_report", "Output -> Overall Run Report", &[
+                    ("Run Scorecard & Download", "Summarizes hashes, checks, duplicates, approvals, and deliverables.", "Attach with exports for compliance proof."),
+                ]),
+                ("help_audit", "Governance -> Audit Log Viewer", &[
+                    ("Logs & Verify Hash Chain", "Displays masked history and verifies no entry was tampered with.", "Run verification after critical batches."),
+                ]),
+                ("help_config", "Governance -> Engine Config", &[
+                    ("Memory, Directories & Policies", "Sets RAM cap, threads, Templates Dir, Audit/Spill/Quarantine Dir, and UI scale.", "Templates Dir is reloaded automatically on save."),
+                ]),
             ];
-            for (title, desc) in screens {
+
+            for (id, title, rows) in sections {
                 egui::Frame::none()
                     .fill(Color32::WHITE)
                     .stroke(Stroke::new(1.0, SLATE_BORDER))
                     .rounding(Rounding::same(5.0))
                     .inner_margin(egui::Margin::same(10.0))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(title).strong().color(EMERALD_DARK));
-                        ui.label(desc);
+                        ui.label(RichText::new(*title).strong().color(EMERALD_DARK).size(fs + 1.0));
+                        ui.add_space(4.0);
+                        egui::Grid::new(*id).striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
+                            ui.label(RichText::new("Menu Item / Option").strong().color(SLATE_TEXT));
+                            ui.label(RichText::new("What It Does (Simple Words)").strong().color(SLATE_TEXT));
+                            ui.label(RichText::new("Tip").strong().color(SLATE_TEXT));
+                            ui.end_row();
+                            for (item, desc, tip) in *rows {
+                                ui.label(RichText::new(*item).strong());
+                                ui.label(*desc);
+                                ui.label(RichText::new(*tip).color(EMERALD_DARK));
+                                ui.end_row();
+                            }
+                        });
                     });
-                ui.add_space(4.0);
+                ui.add_space(8.0);
             }
         });
     }
