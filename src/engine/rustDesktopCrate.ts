@@ -1003,8 +1003,12 @@ impl CleanQueryApp {
                 if r.allow_lossy && lossy_warning(r.source_type, r.target_type).is_some() {
                     parts.push(format!("lossyOk='{}'", r.lossy_reason.trim()));
                 }
-                if r.target_type == DataType::Date && r.date_format != "auto" {
-                    parts.push(format!("dateFmt='{}'", r.date_format));
+                if (r.target_type == DataType::Date || r.target_type == DataType::Timestamp) && r.date_format != "auto" {
+                    let fmt_lbl = if r.date_format == "custom" { r.custom_date_format.as_str() } else { r.date_format.as_str() };
+                    parts.push(format!("dateFmt='{fmt_lbl}'"));
+                }
+                if (r.target_type == DataType::Date || r.target_type == DataType::Timestamp) && r.excel_date_epoch != "1900" {
+                    parts.push(format!("excelEpoch='{}'", r.excel_date_epoch));
                 }
                 format!("{} [{}]", r.column, parts.join(", "))
             })
@@ -3107,14 +3111,14 @@ impl CleanQueryApp {
                         });
                 }
 
-                if rule.target_type == DataType::Date {
+                if rule.target_type == DataType::Date || rule.target_type == DataType::Timestamp {
                     let prev_fmt = rule.date_format.clone();
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label("Preferred Date Format:");
+                        ui.label("Output Date Format:");
                         egui::ComboBox::from_id_salt("pref_date_format_combo")
                             .selected_text(&rule.date_format)
-                            .width(160.0)
+                            .width(170.0)
                             .show_ui(ui, |ui| {
                                 for fmt in [
                                     "auto",
@@ -3124,14 +3128,21 @@ impl CleanQueryApp {
                                     "DD-MM-YYYY",
                                     "MM-DD-YYYY",
                                     "YYYY/MM/DD",
+                                    "YYYY.MM.DD",
+                                    "DD.MM.YYYY",
+                                    "MM/DD/YY",
+                                    "DD/MM/YY",
                                     "DD MMM YYYY",
+                                    "DD MMM YY",
+                                    "MMM DD, YYYY",
+                                    "YYYYMMDD",
+                                    "custom",
                                 ] {
                                     if ui.selectable_value(&mut rule.date_format, fmt.to_string(), fmt).changed() {
                                         dirty = true;
                                     }
                                 }
                             });
-                        ui.colored_label(SLATE_MUTED, "(strictly date-only, no time component)");
                     });
                     if rule.date_format != prev_fmt {
                         audit_msgs.push(format!(
@@ -3139,6 +3150,50 @@ impl CleanQueryApp {
                             rule.column, prev_fmt, rule.date_format
                         ));
                     }
+                    if rule.date_format == "custom" {
+                        let prev_custom = rule.custom_date_format.clone();
+                        ui.horizontal(|ui| {
+                            ui.label("Custom Pattern:");
+                            if ui.add(egui::TextEdit::singleline(&mut rule.custom_date_format).desired_width(180.0).hint_text("DD/MMM/YY")).changed() {
+                                dirty = true;
+                            }
+                            if let Some(sample) = chrono::NaiveDate::from_ymd_opt(2026, 1, 15) {
+                                let preview = cleanquery_rules::format_date_with_custom(sample, "custom", &rule.custom_date_format);
+                                ui.colored_label(EMERALD_DARK, format!("Preview: {preview}"));
+                            }
+                        });
+                        if rule.custom_date_format != prev_custom {
+                            audit_msgs.push(format!(
+                                "Column '{}': custom_date_format: \\"{}\\" -> \\"{}\\"{tpl_tag}",
+                                rule.column, prev_custom, rule.custom_date_format
+                            ));
+                        }
+                    }
+                    let prev_epoch = rule.excel_date_epoch.clone();
+                    ui.horizontal(|ui| {
+                        ui.label("Excel Serial Epoch:");
+                        egui::ComboBox::from_id_salt("excel_date_epoch_combo")
+                            .selected_text(if rule.excel_date_epoch == "1904" { "1904 (Mac)" } else { "1900 (Windows)" })
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_value(&mut rule.excel_date_epoch, "1900".to_string(), "1900 (Windows Excel)").changed() {
+                                    dirty = true;
+                                }
+                                if ui.selectable_value(&mut rule.excel_date_epoch, "1904".to_string(), "1904 (Legacy Mac Excel)").changed() {
+                                    dirty = true;
+                                }
+                            });
+                    });
+                    if rule.excel_date_epoch != prev_epoch {
+                        audit_msgs.push(format!(
+                            "Column '{}': excel_date_epoch: \\"{}\\" -> \\"{}\\"{tpl_tag}",
+                            rule.column, prev_epoch, rule.excel_date_epoch
+                        ));
+                    }
+                    ui.colored_label(
+                        EMERALD_DARK,
+                        "Auto-decodes Excel serials (45292), YYYYMMDD ints, SQLite Julian days, and Unix epochs (s/ms/us/ns).",
+                    );
                 }
 
                     if let Some(ds) = &ds_opt {

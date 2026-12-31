@@ -4,6 +4,45 @@ export function getExtraFormatReaderFiles(): Record<string, string> {
 use cleanquery_core::{CleanQueryError, ErrorCode};
 use std::path::Path;
 
+fn excel_serial_to_string(serial: f64, fallback: &calamine::ExcelDateTime) -> String {
+    if !serial.is_finite() || serial < 0.0 {
+        return format!("{fallback}");
+    }
+    let whole_days = serial.floor() as i64;
+    let frac = serial - whole_days as f64;
+    let mut total_secs = (frac * 86_400.0).round() as i64;
+    let mut extra_days = 0i64;
+    if total_secs >= 86_400 {
+        total_secs -= 86_400;
+        extra_days = 1;
+    }
+    let day_count = whole_days + extra_days;
+    let hh = (total_secs / 3600) as u32;
+    let mm = ((total_secs % 3600) / 60) as u32;
+    let ss = (total_secs % 60) as u32;
+
+    if serial < 1.0 && extra_days == 0 {
+        return format!("{hh:02}:{mm:02}:{ss:02}");
+    }
+    if day_count == 60 {
+        return "1900-02-29".to_string();
+    }
+    let base = if day_count < 60 {
+        chrono::NaiveDate::from_ymd_opt(1899, 12, 31)
+    } else {
+        chrono::NaiveDate::from_ymd_opt(1899, 12, 30)
+    };
+    if let Some(date) = base.and_then(|b| b.checked_add_signed(chrono::Duration::days(day_count))) {
+        if hh == 0 && mm == 0 && ss == 0 {
+            date.format("%Y-%m-%d").to_string()
+        } else {
+            format!("{} {hh:02}:{mm:02}:{ss:02}", date.format("%Y-%m-%d"))
+        }
+    } else {
+        format!("{fallback}")
+    }
+}
+
 fn cell_to_string(cell: &Data) -> String {
     match cell {
         Data::Empty => String::new(),
@@ -17,7 +56,7 @@ fn cell_to_string(cell: &Data) -> String {
             }
         }
         Data::Bool(b) => b.to_string(),
-        Data::DateTime(dt) => format!("{dt}"),
+        Data::DateTime(dt) => excel_serial_to_string(dt.as_f64(), dt),
         Data::DateTimeIso(s) => s.clone(),
         Data::DurationIso(s) => s.clone(),
         Data::Error(e) => format!("{e:?}"),
@@ -139,8 +178,22 @@ fn avro_value_to_string(val: &Value) -> String {
                 .map(|d| d.format("%Y-%m-%d").to_string())
                 .unwrap_or_else(|| days.to_string())
         }
-        Value::TimeMillis(ms) => format!("{ms}ms"),
-        Value::TimeMicros(us) => format!("{us}us"),
+        Value::TimeMillis(ms) => {
+            let total_ms = (*ms).max(0) as u32;
+            let secs = total_ms / 1000;
+            let millis = total_ms % 1000;
+            chrono::NaiveTime::from_num_seconds_from_midnight_opt(secs % 86400, millis * 1_000_000)
+                .map(|t| t.format("%H:%M:%S%.3f").to_string())
+                .unwrap_or_else(|| format!("{ms}ms"))
+        }
+        Value::TimeMicros(us) => {
+            let total_us = (*us).max(0) as u64;
+            let secs = (total_us / 1_000_000) as u32;
+            let nanos = ((total_us % 1_000_000) * 1000) as u32;
+            chrono::NaiveTime::from_num_seconds_from_midnight_opt(secs % 86400, nanos)
+                .map(|t| t.format("%H:%M:%S%.6f").to_string())
+                .unwrap_or_else(|| format!("{us}us"))
+        }
         Value::TimestampMillis(ms) | Value::LocalTimestampMillis(ms) => {
             chrono::DateTime::from_timestamp_millis(*ms)
                 .map(|dt| dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string())

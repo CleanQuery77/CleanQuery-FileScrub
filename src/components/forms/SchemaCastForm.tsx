@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { CastApplyProgress, DataType, DateFormatOption, FileSession, OnCastFailure, RoundingMode, TypeCastRule } from '../../types';
 import {
+  formatDateFromParts,
   getDefaultValueHint,
   getLossyCastWarning,
   previewCastCell,
@@ -49,14 +50,22 @@ const ROUNDING_MODES: Array<{ value: RoundingMode; label: string }> = [
 ];
 
 const DATE_FORMATS: Array<{ value: DateFormatOption; label: string }> = [
-  { value: 'auto', label: 'Auto (Accept & keep preferred default date format)' },
+  { value: 'auto', label: 'Auto (Output YYYY-MM-DD, accept all formats)' },
   { value: 'YYYY-MM-DD', label: 'YYYY-MM-DD (e.g. 2026-01-15)' },
   { value: 'MM/DD/YYYY', label: 'MM/DD/YYYY (e.g. 01/15/2026)' },
   { value: 'DD/MM/YYYY', label: 'DD/MM/YYYY (e.g. 15/01/2026)' },
   { value: 'DD-MM-YYYY', label: 'DD-MM-YYYY (e.g. 15-01-2026)' },
   { value: 'MM-DD-YYYY', label: 'MM-DD-YYYY (e.g. 01-15-2026)' },
   { value: 'YYYY/MM/DD', label: 'YYYY/MM/DD (e.g. 2026/01/15)' },
+  { value: 'YYYY.MM.DD', label: 'YYYY.MM.DD (e.g. 2026.01.15)' },
+  { value: 'DD.MM.YYYY', label: 'DD.MM.YYYY (e.g. 15.01.2026)' },
+  { value: 'MM/DD/YY', label: 'MM/DD/YY (e.g. 01/15/26)' },
+  { value: 'DD/MM/YY', label: 'DD/MM/YY (e.g. 15/01/26)' },
   { value: 'DD MMM YYYY', label: 'DD MMM YYYY (e.g. 15 Jan 2026)' },
+  { value: 'DD MMM YY', label: 'DD MMM YY (e.g. 15 Jan 26)' },
+  { value: 'MMM DD, YYYY', label: 'MMM DD, YYYY (e.g. Jan 15, 2026)' },
+  { value: 'YYYYMMDD', label: 'YYYYMMDD (e.g. 20260115)' },
+  { value: 'custom', label: 'Custom Format Pattern...' },
 ];
 
 export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
@@ -568,7 +577,7 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
                       Default Value ({activeRule.targetType})
                     </span>
                     <span className="text-[11px] text-slate-500 block">
-                      {getDefaultValueHint(activeRule.targetType, activeRule.dateFormat)}
+                      {getDefaultValueHint(activeRule.targetType, activeRule.dateFormat, activeRule.customDateFormat)}
                     </span>
                     <input
                       type="text"
@@ -762,17 +771,57 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
               )}
 
               {(activeRule.targetType === 'Date' || activeRule.targetType === 'Timestamp') && (
-                <div className="space-y-2 pt-2 border-t border-slate-100">
-                  <div className="font-medium text-slate-800">Preferred Date Format</div>
-                  <select
-                    value={activeRule.dateFormat}
-                    onChange={(e) => onUpdateCastRule(activeRule.column, { dateFormat: e.target.value as TypeCastRule['dateFormat'] })}
-                    className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white font-mono"
-                  >
-                    {DATE_FORMATS.map((f) => (
-                      <option key={f.value} value={f.value}>{f.label}</option>
-                    ))}
-                  </select>
+                <div className="space-y-2.5 pt-2 border-t border-slate-100">
+                  <div className="font-medium text-slate-800">Date &amp; Excel Serial Options</div>
+                  <label className="block space-y-1">
+                    <span className="text-slate-600">Output Date Format</span>
+                    <select
+                      value={activeRule.dateFormat}
+                      onChange={(e) => onUpdateCastRule(activeRule.column, { dateFormat: e.target.value as TypeCastRule['dateFormat'] })}
+                      className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white font-mono"
+                    >
+                      {DATE_FORMATS.map((f) => (
+                        <option key={f.value} value={f.value}>{f.label}</option>
+                      ))}
+                    </select>
+                  </label>
+
+                  {activeRule.dateFormat === 'custom' && (
+                    <label className="block space-y-1">
+                      <span className="text-slate-600">Custom Format Pattern</span>
+                      <input
+                        type="text"
+                        value={activeRule.customDateFormat ?? ''}
+                        onChange={(e) => onUpdateCastRule(activeRule.column, { customDateFormat: e.target.value })}
+                        placeholder="e.g. DD/MMM/YY or MMMM DD, YYYY"
+                        className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white font-mono"
+                      />
+                      <span className="text-[11px] text-slate-500 block">
+                        Tokens: <code className="font-mono">YYYY YY MMMM MMM MM M DD D</code> — Preview:{' '}
+                        <strong className="font-mono text-[#047857]">
+                          {formatDateFromParts(2026, 1, 15, 'custom', activeRule.customDateFormat || 'YYYY-MM-DD')}
+                        </strong>
+                      </span>
+                    </label>
+                  )}
+
+                  <label className="block space-y-1">
+                    <span className="text-slate-600">Excel Numeric Serial Epoch</span>
+                    <select
+                      value={activeRule.excelDateEpoch ?? '1900'}
+                      onChange={(e) => onUpdateCastRule(activeRule.column, { excelDateEpoch: e.target.value as '1900' | '1904' })}
+                      className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white font-mono"
+                    >
+                      <option value="1900">1900 System (Windows / Standard Excel — handles leap bug)</option>
+                      <option value="1904">1904 System (Legacy Mac Excel workbooks)</option>
+                    </select>
+                  </label>
+
+                  <p className="text-[11px] text-[#065f46] bg-emerald-50 border border-emerald-200 rounded px-2 py-1.5 leading-snug">
+                    Auto-converts numeric dates from <strong>Excel serials</strong> (e.g. <code className="font-mono">45292</code> → <code className="font-mono">2024-01-01</code>),{' '}
+                    <strong>YYYYMMDD</strong> ints (<code className="font-mono">20261231</code>), <strong>SQLite Julian days</strong> (<code className="font-mono">2460310.5</code>), and{' '}
+                    <strong>Unix epochs</strong> (s / ms / µs / ns) into your chosen format.
+                  </p>
                 </div>
               )}
             </div>

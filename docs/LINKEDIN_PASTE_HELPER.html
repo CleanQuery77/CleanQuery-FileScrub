@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CleanQuery-FileScrub — LinkedIn Company Article Copy-Paste Helper</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f3f6f8;
+      color: #191919;
+      margin: 0;
+      padding: 24px;
+      line-height: 1.6;
+    }
+    .toolbar {
+      position: sticky;
+      top: 12px;
+      z-index: 100;
+      max-width: 820px;
+      margin: 0 auto 20px auto;
+      background: #0f172a;
+      color: #fff;
+      padding: 16px 20px;
+      border-radius: 12px;
+      box-shadow: 0 10px 25px rgba(15, 23, 42, 0.22);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .toolbar p {
+      margin: 4px 0 0 0;
+      font-size: 13px;
+      color: #cbd5e1;
+    }
+    .btn {
+      background: #10b981;
+      color: #052e16;
+      border: none;
+      padding: 10px 18px;
+      border-radius: 8px;
+      font-weight: 700;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    .btn:hover { background: #34d399; }
+    .article-shell {
+      max-width: 820px;
+      margin: 0 auto;
+      background: #ffffff;
+      padding: 40px;
+      border-radius: 12px;
+      box-shadow: 0 2px 12px rgba(0,0,0,0.06);
+    }
+    .image-slot {
+      margin: 22px 0;
+      padding: 14px;
+      border: 2px dashed #10b981;
+      border-radius: 10px;
+      background: #ecfdf5;
+    }
+    .image-slot-label {
+      font-size: 13px;
+      font-weight: 700;
+      color: #065f46;
+      margin-bottom: 10px;
+    }
+    .image-slot img {
+      max-width: 100%;
+      border-radius: 8px;
+      display: block;
+    }
+    pre {
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      padding: 14px;
+      border-radius: 8px;
+      overflow-x: auto;
+      font-size: 12.5px;
+      line-height: 1.4;
+    }
+    blockquote {
+      border-left: 4px solid #10b981;
+      margin: 16px 0;
+      padding: 8px 16px;
+      background: #f8fafc;
+    }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <div>
+      <strong>LinkedIn Company Page Paste Helper</strong>
+      <p>1) Click Copy Article Text &nbsp;·&nbsp; 2) Paste into LinkedIn "Write article" &nbsp;·&nbsp; 3) Drag the 4 JPGs from <code>docs/images/</code> into each green box spot.</p>
+    </div>
+    <button class="btn" id="copyBtn" onclick="copyForLinkedIn()">Copy Formatted Article Text</button>
+  </div>
+
+  <article class="article-shell" id="articleContent">
+    <h1>Meet Captain Scrub: Why We Built a Local-First, Rust-Powered Data Cleaning Engine (No More Spreadsheet Horror Stories!)</h1>
+
+    <blockquote>
+      <p><strong>TL;DR</strong>: Every data team has survived the <em>Friday 4:55 PM Dirty CSV Incident</em>. We built <strong>CleanQuery-FileScrub</strong> — a local-first, zero-upload data scrubbing &amp; audit workbench backed by an <strong>8-crate pure-Rust engine</strong> and a <strong>React/TypeScript interactive workbench</strong> — so your data never leaves your laptop, bad rows never sneak into production, and every single click is locked in a tamper-evident SHA-256 audit chain.</p>
+    </blockquote>
+
+    <h2>Episode 1: The Friday 4:55 PM Horror Movie</h2>
+    <p>Picture this. Your team just received a <code>final_final_v3_REAL.xlsx</code> file from a partner.</p>
+    <p>You open it expecting tidy rows. Instead, <strong>The Dirty Data Villains</strong> jump straight out of your screen:</p>
+
+    <div class="image-slot" data-linkedin-marker="[INSERT IMAGE HERE: docs/images/comic_chaos.jpg]">
+      <div class="image-slot-label">Drag &amp; drop into LinkedIn here: <code>docs/images/comic_chaos.jpg</code></div>
+      <img src="./images/comic_chaos.jpg" alt="Comic chaos: overwhelmed analyst surrounded by Nullzilla, Duppy the Clone, and Format Goblin" />
+    </div>
+
+    <h3>Meet the Villains</h3>
+    <ul>
+      <li><strong>Nullzilla</strong> — Injects invisible <code>NULL</code>, <code>N/A</code>, <code>""</code>, and whitespace-only zombies into required IDs &amp; amounts. <em>"Is that empty… or is it a string saying 'null'?"</em> Breaks joins, skews KPIs, and triggers <code>NOT NULL</code> crashes downstream.</li>
+      <li><strong>Duppy the Clone</strong> — Multiplies order <code>#1042</code> three times with slightly different timestamps. <em>"Double the rows, double the revenue!"</em> Inflates financial totals and poisons composite primary keys.</li>
+      <li><strong>Format Goblin</strong> — Mixes <code>2026-12-31</code>, <code>31/12/2026</code>, <code>Dec 31</code>, <code>($99.50)</code>, <em>and</em> raw Excel serials like <code>45292</code> or Unix ints <code>1704067200</code> in the <em>exact same column</em>. <em>"Good luck guessing if 45292 is a row ID or New Year's Day!"</em> Causes silent date swaps and 1900 vs. 1904 Mac Excel 4-year shifts.</li>
+      <li><strong>Mr. Silent Corruption</strong> — Truncates ZIP archives, swaps encodings, or quietly flips a value during a manual edit. <em>"Nobody will notice until the audit!"</em> Produces unreproducible numbers with zero audit trail.</li>
+    </ul>
+
+    <h2>Episode 2: Enter Captain Scrub &amp; The Quality Squad</h2>
+    <p>Instead of writing another throwaway 400-line Python script (that only works on <em>one</em> file until someone changes a column name), we built <strong>CleanQuery-FileScrub</strong> — <em>"Clean Data. Clear Answers."</em></p>
+
+    <div class="image-slot" data-linkedin-marker="[INSERT IMAGE HERE: docs/images/comic_hero.jpg]">
+      <div class="image-slot-label">Drag &amp; drop into LinkedIn here: <code>docs/images/comic_hero.jpg</code></div>
+      <img src="./images/comic_hero.jpg" alt="Captain Scrub transforming chaotic raw rows into crisp verified cards sealed with SHA-256 padlock" />
+    </div>
+
+    <h3>Meet the Heroes</h3>
+    <ul>
+      <li><strong>Captain Scrub (<code>cleanquery-engine</code>)</strong> — Single-Pass Rust Scrubbing Engine: streams CSV, Excel, Parquet, Avro, ORC, Arrow, JSON, XML, and SQLite with <strong>constant-memory safety</strong>, trims extra spaces, applies defaults, casts types, and routes bad rows cleanly to quarantine.</li>
+      <li><strong>Inspector Gate (<code>cleanquery-rules</code> + <code>cleanquery-config</code>)</strong> — Pre-Flight Validation &amp; Policy Guard: checks file integrity, locks reusable <strong>Rule Templates</strong>, enforces <code>NOT NULL</code>, <code>REGEX</code>, <code>MIN/MAX</code>, composite Primary Keys, and deduplication policies <em>before</em> a single dirty row escapes.</li>
+      <li><strong>Hash-Chain Hound (<code>cleanquery-audit</code>)</strong> — Tamper-Evident Audit Sentinel: logs <strong>every action — good, bad, and ugly</strong> (file opens, integrity errors, column-level renames/defaults/trims, rule hits, grouped rejection reasons, template decisions) into a <strong>SHA-256 hash-chained NDJSON audit log</strong>.</li>
+    </ul>
+
+    <h3>Comic Storyboard: Before vs. After</h3>
+    <pre>+------------------------------------------+      +------------------------------------------+
+|          BEFORE (The Chaos Loop)         |      |        AFTER (CleanQuery-FileScrub)      |
++------------------------------------------+      +------------------------------------------+
+|  [Partner sends dirty_orders.xlsx]       |      |  [Partner sends dirty_orders.xlsx]       |
+|                 |                        |      |                 |                        |
+|                 v                        |      |                 v                        |
+|     Open in Excel -&gt; Computer freezes    |      |   Inspector Gate checks file health      |
+|                 |                        |      |   &amp; locks Template Mode                  |
+|                 v                        |      |                 |                        |
+|    Find/Replace -&gt; Silent corruption!    |      |                 v                        |
+|    (Dates swapped, zeros vanished)       |      |   Captain Scrub profiles columns, runs   |
+|                 |                        |      |   PK/dedup &amp; validation rules, casts     |
+|                 v                        |      |                 |                        |
+|     Upload to random "free online tool"  |      |        +--------+--------+               |
+|     (Security team fainted!)             |      |        v                 v               |
+|                 |                        |      |  [Clean Output]   [Quarantine CSV]       |
+|                 v                        |      |  (verified types) (grouped reasons)      |
+|   "Who edited row 4,912?" -&gt; *Crickets*  |      |                 |                        |
++------------------------------------------+      |                 v                        |
+                                                  |  Hash-Chain Hound seals SHA-256 Audit    |
+                                                  |  (100% local, reproducible, verifiable)  |
+                                                  +------------------------------------------+</pre>
+
+    <h2>What CleanQuery-FileScrub Actually Does</h2>
+    <p>CleanQuery-FileScrub is a <strong>local-first desktop &amp; browser workbench</strong> organized as a clean, guided MDI workflow:</p>
+    <ol>
+      <li><strong>Governance -&gt; Engine Config</strong>: Tune RAM cap (<code>max_ram_mb</code>), spill directory, output/audit/quarantine/templates folders, UI font size, and button scale — with plain-English bracketed <code>[help hints]</code> right beside every setting.</li>
+      <li><strong>File -&gt; Ingest &amp; Queue</strong>: Pick a <strong>Rule Template mode</strong> (<em>No Template</em>, <em>Use Existing Template</em>, or <em>Create New Template</em>) and ingest files locally while automatically logging the exact template name and path before parsing even begins.</li>
+      <li><strong>File Health Check &amp; Summary</strong>: Catch truncated ZIP/Excel archives, bad encodings, and corrupt headers immediately — with the failing file's name and path logged accurately every time.</li>
+      <li><strong>Schema &amp; Type Casting</strong>: Rename columns, toggle extra-space trimming, assign validated default values, cast to <strong>Date</strong> or <strong>Timestamp</strong> with <strong>15+ date presets</strong> or a <strong>Custom Format Pattern builder</strong> (<code>YYYY YY MMMM MMM MM M DD D</code>) with live preview, pick the <strong>Excel Numeric Serial Epoch (<code>1900</code> vs. <code>1904</code>)</strong>, and inspect a live <strong>side-by-side Column Profile table</strong> on the right. Every column-level tweak is logged to the audit trail.</li>
+      <li><strong>Primary Key &amp; Custom Checks</strong>: Configure composite PKs and dedup policies, evaluate <code>NOT NULL</code> / <code>REGEX</code> / <code>MIN-MAX</code> / custom rules via <strong><code>+ Evaluate Rule</code></strong>, view the active-file Column Profile table, and check a built-in <strong>Validation Rule Reference Guide</strong>.</li>
+      <li><strong>Output -&gt; Export Cleaned File</strong>: Produce clean output, a <strong>Quarantine CSV</strong> with rejected rows <strong>grouped by reason (<code>[E-REJ-GRP]</code>)</strong>, a <strong>SHA-256 manifest sidecar</strong>, and the complete audit log.</li>
+      <li><strong>Audit Log Viewer &amp; About Help</strong>: Trace every step from app load to exit/error, verify the SHA-256 hash chain, and open the single-screen <strong>Screen Help Guide</strong> organized by parent menu.</li>
+    </ol>
+
+    <div class="image-slot" data-linkedin-marker="[INSERT IMAGE HERE: docs/images/architecture_infographic.jpg]">
+      <div class="image-slot-label">Drag &amp; drop into LinkedIn here: <code>docs/images/architecture_infographic.jpg</code></div>
+      <img src="./images/architecture_infographic.jpg" alt="Four-stage flat infographic: Data Sources to Shield Gate to Single-Pass Rust Engine to Outputs" />
+    </div>
+
+    <h2>Episode 3: How Captain Scrub Defeated Excel's Hidden <code>45292</code> Date Trap (And Parquet, Avro &amp; SQLite Too!)</h2>
+    <p>Ever imported an <code>.xlsx</code> spreadsheet into a pipeline and wondered why <code>2024-01-01</code> suddenly became <strong><code>45292</code></strong> (or <code>45292.5</code> for noon)?</p>
+    <p>Welcome to the Format Goblin's favorite prank: <strong>spreadsheets and binary analytics formats rarely store dates as text strings under the hood.</strong> They store integers, floats, epoch offsets, or Julian Day numbers — and if an engine blindly calls <code>.to_string()</code>, teams get cryptic numbers instead of dates.</p>
+
+    <div class="image-slot" data-linkedin-marker="[INSERT IMAGE HERE: docs/images/comic_date_decoder.jpg]">
+      <div class="image-slot-label">Drag &amp; drop into LinkedIn here: <code>docs/images/comic_date_decoder.jpg</code></div>
+      <img src="./images/comic_date_decoder.jpg" alt="Format Goblin hurling raw Excel serials and binary timestamps while Captain Scrub decodes them into clean custom-formatted dates" />
+    </div>
+
+    <h3>What Was Actually Happening Under the Hood (Across 6 Formats!)</h3>
+    <p>While fixing Excel serial dates, our engineering team audited <strong>every format CleanQuery-FileScrub supports</strong> and closed the same family of silent date/time traps across both the <strong>Web Workbench</strong> and the <strong>8-crate Rust engine</strong>:</p>
+    <ul>
+      <li><strong>Excel (<code>.xlsx</code>, <code>.xlsm</code>, <code>.xlsb</code>, <code>.xls</code>, <code>.ods</code>)</strong>: Stores dates as floating-point serial days since <code>1900</code> (with the Lotus 1-2-3 fake <code>1900-02-29</code> leap-day bug) or legacy Mac <code>1904</code>, plus <code>&lt; 1.0</code> time fractions. <code>cleanquery-formats</code> converts <code>calamine 0.27</code> <code>Data::DateTime</code> serials via <code>dt.as_f64()</code> + <code>chrono::NaiveDate</code>, and lets users toggle <strong><code>1900</code> vs. <code>1904</code> Excel Serial Epoch</strong> even when numbers arrive untagged.</li>
+      <li><strong>Apache Parquet</strong>: Binary columns store <code>Field::Date</code>, <code>TimestampMillis</code>, and <code>TimestampMicros</code> — now explicitly decoded in <code>parquet_io.rs</code> into exact calendar dates &amp; timestamps instead of raw unit integers.</li>
+      <li><strong>Apache Avro</strong>: <code>Value::TimeMillis</code> / <code>Value::TimeMicros</code> serialize as raw strings like <code>45000ms</code> or <code>45000000us</code> — now normalized into <code>HH:MM:SS.mmm</code> and <code>HH:MM:SS.ffffff</code> alongside Avro <code>Date</code> offsets.</li>
+      <li><strong>SQLite &amp; Numeric Dumps</strong>: Smart numeric date/time detector uses exact <code>i64</code> <code>div_euclid</code>/<code>rem_euclid</code> arithmetic to decode Julian Day floats (<code>2460310.5</code>), compact <code>YYYYMMDD</code> integers (<code>20261231</code>), and Unix epochs across seconds, milliseconds, microseconds, and nanoseconds.</li>
+    </ul>
+
+    <h3>Your Rules, Your Date Format (15+ Presets + Custom Pattern Builder)</h3>
+    <p>In <strong>Schema &amp; Type Casting</strong> (for both <strong>Date</strong> and <strong>Timestamp</strong> columns, across both the Browser Workbench and Native Desktop App), teams get:</p>
+    <ul>
+      <li><strong>15+ instant presets</strong> (<code>YYYY-MM-DD</code>, <code>DD/MM/YYYY</code>, <code>MM/DD/YYYY</code>, <code>DD MMM YYYY</code>, <code>DD MMM YY</code>, <code>MMM DD, YYYY</code>, <code>YYYYMMDD</code>, and more)</li>
+      <li><strong>Custom Format Pattern Builder</strong> supporting <code>YYYY</code>, <code>YY</code>, <code>MMMM</code>, <code>MMM</code>, <code>MM</code>, <code>M</code>, <code>DD</code>, and <code>D</code> with a <strong>live preview</strong> inside the form</li>
+      <li><strong>Excel Numeric Serial Epoch (<code>1900</code> / <code>1904</code>)</strong> selector saved inside <strong>Rule Templates</strong> and recorded in the <strong>SHA-256 Audit Log</strong></li>
+    </ul>
+
+    <h2>Architecture Deep Dive (Diagrams!)</h2>
+
+    <h3>Diagram 1: Single-Pass Pipeline Architecture</h3>
+    <pre>[Data Sources: CSV · XLSX · Parquet · Avro · ORC · Arrow · JSON · XML · SQLite]
+                                   |
+                                   v
+            [Shield Gate: Engine Config &amp; Template Policy Check]
+                                   |
+                                   v
+          [Health Check: Integrity · Encoding · Compression Sniffing]
+                     |                               |
+                   VALID                    CORRUPT / TRUNCATED
+                     v                               v
+     [Single-Pass Rust Engine]             [Immediate Error Audit]
+     Column Profile · PK &amp; Dedup           Exact File Name &amp; Path
+     Validation Rules · Casting            Zero Silent Failures
+           |               |                         |
+       PASS ROWS      REJECT ROWS                    |
+           v               v                         |
+    [Clean Output]  [Quarantine CSV]                 |
+    + SHA-256       Grouped by Reason                |
+      Manifest      [E-REJ-GRP]                      |
+           |               |                         |
+           +---------------+-------------------------+
+                           v
+           [Tamper-Evident NDJSON Audit Hash Chain]</pre>
+
+    <h3>Diagram 2: The 8-Crate Pure-Rust Workspace</h3>
+    <pre>+-----------------------------------------------------------------------+
+|                         cleanquery-filescrub                          |
+|                         (Rust Cargo Workspace)                        |
++-----------------------------------------------------------------------+
+|   UI &amp; CLI Entrypoints                                                |
+|   +-------------------------------+ +-------------------------------+ |
+|   |      cleanquery-desktop       | |        cleanquery-cli         | |
+|   |   eframe 0.29 / egui 0.29     | |            clap 4             | |
+|   |   rfd 0.15 / image 0.25       | |  headless CI/CD &amp; audit-verify| |
+|   +---------------+---------------+ +---------------+---------------+ |
+|                   |                                 |                 |
+|                   +----------------+----------------+                 |
+|                                    v                                  |
+|   Orchestration                                                       |
+|   +-----------------------------------------------------------------+ |
+|   |                        cleanquery-engine                        | |
+|   |     single-pass pipeline, spill-aware streaming, manifests      | |
+|   +--------+-----------------------+-----------------------+--------+ |
+|            |                       |                       |          |
+|            v                       v                       v          |
+|   +----------------+      +-----------------+      +----------------+ |
+|   | cleanquery-    |      | cleanquery-     |      | cleanquery-    | |
+|   | formats        |      | rules           |      | audit          | |
+|   | parquet/arrow  |      | regex 1, PKs,   |      | sha2 0.10      | |
+|   | avro, orc-rust |      | dedup, casting, |      | chrono 0.4     | |
+|   | calamine, csv  |      | validation      |      | NDJSON chain   | |
+|   | xlsxwriter,    |      +-----------------+      +----------------+ |
+|   | rusqlite, xml, |                                                  |
+|   | flate2/zstd/bz |                                                  |
+|   +--------+-------+                                                  |
+|            |                                                          |
+|            +-----------------------+-----------------------+          |
+|                                    v                                  |
+|   Foundations                                                         |
+|   +-------------------------------+ +-------------------------------+ |
+|   |       cleanquery-config       | |        cleanquery-core        | |
+|   |  toml 0.8, Engine Config &amp;    | |  shared types, thiserror 1,   | |
+|   |  rule template persistence    | |  serde/serde_json, uuid 1     | |
+|   +-------------------------------+ +-------------------------------+ |
++-----------------------------------------------------------------------+</pre>
+
+    <h3>Diagram 3: The Tamper-Evident SHA-256 Audit Hash Chain</h3>
+    <pre>+--------------------------+      +--------------------------+      +--------------------------+
+| Entry #1 (App Load)      |      | Entry #2 (Template Pick) |      | Entry #3 (Reject Group)  |
+| prev: 00000000...GENESIS |      | prev: 9f8a1c3b...        |      | prev: 4d2e77a1...        |
+| file: orders.xlsx        | ---&gt; | msg: Existing Template   | ---&gt; | code: [E-REJ-GRP]        |
+| event: SESSION_START     |      |      C:\tpl\orders.json  |      | msg: NOT_NULL x14 rows   |
+| hash: 9f8a1c3b...        |      | hash: 4d2e77a1...        |      | hash: b7c029fe...        |
++--------------------------+      +--------------------------+      +--------------------------+
+                                              ^
+                 Tamper with Entry #2? -------+---&gt; Hash mismatch detected immediately!</pre>
+
+    <h3>Diagram 4: Primary Key, Deduplication &amp; Validation Flow</h3>
+    <pre>                     [Incoming Row]
+                           |
+                           v
+               +-----------------------+
+               | 02. Validation Rules  |  (NOT NULL, REGEX, MIN/MAX, etc.)
+               +-----------+-----------+
+                           |
+            +--------------+--------------+
+            | FAIL                        | PASS
+            v                             v
+  [Quarantine CSV]            +-----------------------+
+  + Grouped Reason            |  Composite PK Check   |
+  [E-REJ-GRP] logged          +-----------+-----------+
+                                          |
+                           +--------------+--------------+
+                           | DUPLICATE                   | UNIQUE
+                           v                             v
+               [Apply Dedup Policy]            [Keep Clean Row]
+               (Keep First / Last /                      |
+                Quarantine All Dupes)                    v
+                           |                   +-------------------+
+                           +-----------------&gt; |   Clean Output    |
+                                               |  + Manifest Hash  |
+                                               +-------------------+</pre>
+
+    <h3>Diagram 5: Multi-Format Serial &amp; Epoch Date Decoder Flow</h3>
+    <pre>  [Excel Serial]    [Parquet Date/TS]    [Avro TimeMillis]    [SQLite Julian / Unix / YYYYMMDD]
+   45292 / .5        days / ms / us       45000ms / us         2460310.5 / 1704067200 / 20261231
+        |                   |                   |                              |
+        +-------------------+-------------------+------------------------------+
+                                                |
+                                                v
+                       +-------------------------------------------------+
+                       |  Multi-Format Decoder (cleanquery-formats/rules)|
+                       |  - Epoch Toggle: Excel 1900 (Lotus fix) / 1904  |
+                       |  - Exact i64 div_euclid/rem_euclid Unix ns-&gt;s   |
+                       |  - Julian Day &amp; YYYYMMDD integer detection      |
+                       +------------------------+------------------------+
+                                                |
+                                                v
+                       +-------------------------------------------------+
+                       |  User Output Pattern (Date &amp; Timestamp Columns) |
+                       |  - 15+ Presets OR Custom Tokens:                |
+                       |    YYYY  YY  MMMM  MMM  MM  M  DD  D            |
+                       |  - Saved in Rule Template + Audited in SHA-256  |
+                       +------------------------+------------------------+
+                                                |
+                                                v
+                          "2024-01-01"  |  "15 Jan 26"  |  "Dec 31, 2026"</pre>
+
+    <h2>Tech Stack (Zero Hand-Waving, 100% Real Crates)</h2>
+    <ul>
+      <li><strong>Interactive Web Workbench</strong>: React 19, TypeScript, Vite, Tailwind CSS, JSZip (browser-local processing + <code>localStorage</code> persistence)</li>
+      <li><strong>Native Desktop GUI</strong>: Rust, <code>eframe 0.29</code>, <code>egui 0.29</code>, <code>rfd 0.15</code>, <code>image 0.25</code></li>
+      <li><strong>CLI &amp; Automation</strong>: <code>clap 4</code> (<code>cleanquery-cli</code> for headless pipelines and <code>audit-verify</code>)</li>
+      <li><strong>Columnar &amp; Big Data</strong>: <code>parquet 53</code>, <code>arrow-* 53</code>, <code>apache-avro 0.17</code>, <code>orc-rust 0.5</code></li>
+      <li><strong>Spreadsheets, Docs &amp; DB</strong>: <code>calamine 0.27</code>, <code>rust_xlsxwriter 0.79</code> (<code>constant_memory</code>), <code>rusqlite 0.32</code>, <code>csv 1</code>, <code>quick-xml 0.37</code></li>
+      <li><strong>Compression &amp; Streams</strong>: <code>flate2 1</code> (gzip), <code>ruzstd 0.7</code> (zstd), <code>bzip2-rs 0.1</code>, <code>zip ~2.5</code></li>
+      <li><strong>Rules, Config &amp; Security</strong>: <code>regex 1</code>, <code>sha2 0.10</code>, <code>hex 0.4</code>, <code>chrono 0.4</code>, <code>serde</code>/<code>serde_json</code>, <code>toml 0.8</code>, <code>thiserror 1</code>, <code>uuid 1</code></li>
+      <li><strong>Cross-Platform Packaging</strong>: <code>cargo-packager</code> (<code>Packager.toml</code>), <code>installers/windows/build_windows.ps1</code>, <code>installers/macos/build_macos.sh</code>, <code>.github/workflows/release.yml</code></li>
+    </ul>
+
+    <h2>Why Rust Transformed the Architecture</h2>
+    <p>Why not just ship another Electron + Python wrapper? Because <strong>Rust changes the physics of a desktop data tool</strong>:</p>
+    <ol>
+      <li><strong>No Garbage-Collection Stutter</strong>: Large batch scans and Excel/Parquet streams stay smooth and predictable without sudden GC pauses freezing the UI.</li>
+      <li><strong>Constant-Memory Streaming</strong>: Combined with <code>rust_xlsxwriter</code> (<code>constant_memory</code>), Arrow/Parquet readers, and configurable spill thresholds (<code>max_ram_mb</code>), files don't blow up laptop RAM.</li>
+      <li><strong>One Fast Native Binary (No Electron Bloat)</strong>: No bundled Chromium browser, no Node runtime required for end users, instant cold start, ~120 MB footprint.</li>
+      <li><strong>Type &amp; Memory Safety at the Parser Layer</strong>: Malformed ZIPs, weird encodings, and corrupted spreadsheets surface as explicit <code>thiserror</code> failures — never segfaults or silent undefined behavior.</li>
+      <li><strong>Built-In Cryptographic Auditability</strong>: <code>sha2</code> + <code>chrono</code> + <code>serde_json</code> live right inside the core workspace, so manifest hashing and the NDJSON audit hash chain are native, zero-overhead primitives.</li>
+      <li><strong>Same Engine Everywhere</strong>: Both the <code>egui</code> desktop app (<code>cleanquery-desktop</code>) and the headless CLI (<code>cleanquery-cli</code>) share the exact same <code>cleanquery-engine</code>, <code>cleanquery-rules</code>, and <code>cleanquery-audit</code> crates — what teams test visually is <em>byte-for-byte</em> what runs in CI/CD.</li>
+    </ol>
+
+    <h2>Pros of CleanQuery-FileScrub</h2>
+    <ul>
+      <li><strong>100% Local-First &amp; Private</strong>: Zero cloud uploads, zero telemetry, zero SaaS lock-in.</li>
+      <li><strong>Template-Driven Consistency</strong>: Reuse cleaning schemas and validation rules across recurring vendor files with explicit pre-ingest audit tracking.</li>
+      <li><strong>Glass-Box Observability</strong>: Every click, config tweak, column default, rename, trim, rule evaluation, and grouped rejection reason lands in the audit log.</li>
+      <li><strong>Dual Mode</strong>: Try workflows immediately in the local <strong>Web Workbench</strong> (<code>npm run dev</code>), or run heavy binary formats (Parquet, Avro, ORC, Arrow, SQLite, big Excel) in the <strong>native Rust desktop app / CLI</strong>.</li>
+      <li><strong>Built-In Guidance</strong>: Bracketed Engine Config explanations, single-screen Screen Help Guide, live Column Profile tables, live custom date format previews, and a Validation Rule Reference Guide right inside the forms.</li>
+      <li><strong>Battle-Tested Cross-Format Dates</strong>: Decodes Excel <code>1900</code>/<code>1904</code> serials, Parquet/Avro binary dates, SQLite Julian Days, <code>YYYYMMDD</code> ints, and Unix epochs (<code>s</code>/<code>ms</code>/<code>us</code>/<code>ns</code>) consistently across Web, Desktop, and CLI.</li>
+    </ul>
+
+    <h2>Download, Installers &amp; GitHub Repo</h2>
+    <ul>
+      <li><strong>GitHub Repository</strong> <em>(replace placeholder with your organization's live repo URL after publishing)</em>: <code>https://github.com/&lt;your-org&gt;/cleanquery-filescrub</code></li>
+      <li><strong>Included Installation Package (<code>installers/</code> folder)</strong>:
+        <ul>
+          <li><code>installers/CleanQuery-FileScrub_Installation_Guide.pdf</code> — printable PDF guide for Windows, macOS, Local Web App, Source Builds, First-Run Audit Verification, and Troubleshooting.</li>
+          <li><code>installers/INSTALLATION_GUIDE.md</code> — Markdown edition of the guide.</li>
+          <li><code>installers/windows/build_windows.ps1</code> — PowerShell packager script for <code>.exe</code> (NSIS) and <code>.msi</code> (WiX).</li>
+          <li><code>installers/macos/build_macos.sh</code> — macOS packager script for <code>.app</code> / <code>.dmg</code>.</li>
+          <li><code>installers/README.md</code> — quick overview of the release setup.</li>
+        </ul>
+      </li>
+    </ul>
+
+    <h2>Over to You — Help Shape v0.2!</h2>
+    <p>We built CleanQuery-FileScrub to end spreadsheet nightmares and make trustworthy, local-first data scrubbing accessible to every data team — <strong>and we'd love your brutally honest feedback!</strong></p>
+
+    <blockquote>
+      <p><strong>Quick Poll Idea (for LinkedIn)</strong><br />
+      <strong>Which Dirty Data Villain ruins your week the most?</strong><br />
+      1. Nullzilla (<code>NULL</code> / <code>N/A</code> / sneaky blanks)<br />
+      2. Duppy the Clone (duplicate primary keys)<br />
+      3. Format Goblin (mixed dates &amp; currencies)<br />
+      4. Mr. Silent Corruption (mystery edits &amp; zero audit trail)</p>
+    </blockquote>
+
+    <h3>Drop a Comment!</h3>
+    <ul>
+      <li>Which <strong>file format</strong> or <strong>validation rule</strong> should Captain Scrub tackle next?</li>
+      <li>Would your team prefer a <strong>portable no-install zip</strong> alongside the <code>.exe</code>/<code>.msi</code>/<code>.dmg</code>?</li>
+      <li>What's the <strong>wildest dirty-data bug</strong> your team has ever caught before it hit production?</li>
+    </ul>
+
+    <p><em>Clean Data. Clear Answers.</em><br />
+    Contact our team: <code>cleanquery77@protonmail.com</code></p>
+    <p>#RustLang #DataEngineering #DataQuality #OpenSource #LocalFirst #ETL #Analytics #SoftwareArchitecture #DataCleaning #DataGovernance</p>
+  </article>
+
+  <script>
+    async function copyForLinkedIn() {
+      const btn = document.getElementById('copyBtn');
+      const source = document.getElementById('articleContent').cloneNode(true);
+      source.querySelectorAll('.image-slot').forEach(slot => {
+        const p = document.createElement('p');
+        p.innerHTML = '<strong>' + slot.getAttribute('data-linkedin-marker') + '</strong>';
+        slot.replaceWith(p);
+      });
+      const html = source.innerHTML;
+      const text = source.innerText;
+      try {
+        if (navigator.clipboard && window.ClipboardItem) {
+          await navigator.clipboard.write([
+            new ClipboardItem({
+              'text/html': new Blob([html], { type: 'text/html' }),
+              'text/plain': new Blob([text], { type: 'text/plain' })
+            })
+          ]);
+        } else {
+          await navigator.clipboard.writeText(text);
+        }
+        btn.textContent = 'Copied! Paste into LinkedIn Article';
+        setTimeout(() => (btn.textContent = 'Copy Formatted Article Text'), 3000);
+      } catch (err) {
+        btn.textContent = 'Select white box (Ctrl+A) and Copy (Ctrl+C)';
+      }
+    }
+  </script>
+</body>
+</html>

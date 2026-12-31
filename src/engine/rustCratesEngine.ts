@@ -562,18 +562,158 @@ pub struct CastCellOutcome {
 }
 
 pub fn format_date_with_pref(date: NaiveDate, pref: &str) -> String {
+    format_date_with_custom(date, pref, "")
+}
+
+pub fn format_date_with_custom(date: NaiveDate, pref: &str, custom_pattern: &str) -> String {
     match pref {
         "MM/DD/YYYY" => date.format("%m/%d/%Y").to_string(),
         "DD/MM/YYYY" => date.format("%d/%m/%Y").to_string(),
         "DD-MM-YYYY" => date.format("%d-%m-%Y").to_string(),
         "MM-DD-YYYY" => date.format("%m-%d-%Y").to_string(),
         "YYYY/MM/DD" => date.format("%Y/%m/%d").to_string(),
+        "YYYY.MM.DD" => date.format("%Y.%m.%d").to_string(),
+        "DD.MM.YYYY" => date.format("%d.%m.%Y").to_string(),
+        "MM/DD/YY" => date.format("%m/%d/%y").to_string(),
+        "DD/MM/YY" => date.format("%d/%m/%y").to_string(),
         "DD MMM YYYY" => date.format("%d %b %Y").to_string(),
+        "DD MMM YY" => date.format("%d %b %y").to_string(),
+        "MMM DD, YYYY" => date.format("%b %d, %Y").to_string(),
+        "YYYYMMDD" => date.format("%Y%m%d").to_string(),
+        "custom" => {
+            let pat = if custom_pattern.trim().is_empty() { "YYYY-MM-DD" } else { custom_pattern.trim() };
+            let chrono_pat = pat
+                .replace("YYYY", "%Y")
+                .replace("YY", "%y")
+                .replace("MMMM", "%B")
+                .replace("MMM", "%b")
+                .replace("MM", "%m")
+                .replace("DD", "%d");
+            let mut out = String::with_capacity(chrono_pat.len() + 4);
+            let chars: Vec<char> = chrono_pat.chars().collect();
+            let mut i = 0usize;
+            while i < chars.len() {
+                if chars[i] == '%' && i + 1 < chars.len() {
+                    out.push('%');
+                    out.push(chars[i + 1]);
+                    i += 2;
+                } else if chars[i] == 'M' {
+                    out.push_str("%-m");
+                    i += 1;
+                } else if chars[i] == 'D' {
+                    out.push_str("%-d");
+                    i += 1;
+                } else {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            }
+            date.format(&out).to_string()
+        }
         "YYYY-MM-DD" | "auto" | _ => date.format("%Y-%m-%d").to_string(),
     }
 }
 
+/// Decodes numeric date/time representations from Excel, SQLite, Parquet, Avro, ORC, JSON, and CSV:
+/// - Compact YYYYMMDD integers (e.g. 20261231)
+/// - Excel serial dates (1900 Windows epoch w/ leap bug, or 1904 legacy Mac epoch) including fractional time
+/// - SQLite Julian Day numbers (e.g. 2460310.5)
+/// - Unix epoch seconds / milliseconds / microseconds / nanoseconds
+pub fn parse_numeric_datetime(val: &str, excel_epoch: &str) -> Option<(NaiveDateTime, bool)> {
+    let s = val.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let num: f64 = s.parse().ok()?;
+    if !num.is_finite() {
+        return None;
+    }
+    let abs = num.abs();
+
+    if s.len() == 8 && s.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(d) = NaiveDate::parse_from_str(s, "%Y%m%d") {
+            let y = d.format("%Y").to_string().parse::<i32>().unwrap_or(0);
+            if (1800..=2200).contains(&y) {
+                return Some((d.and_hms_opt(0, 0, 0)?, false));
+            }
+        }
+    }
+
+    if (1e17..=9.2e18).contains(&abs) {
+        if let Ok(ns) = s.parse::<i64>() {
+            let secs = ns.div_euclid(1_000_000_000);
+            let nanos = ns.rem_euclid(1_000_000_000) as u32;
+            let dt = chrono::DateTime::from_timestamp(secs, nanos)?.naive_utc();
+            let has_time = dt.time() != chrono::NaiveTime::from_hms_opt(0, 0, 0)?;
+            return Some((dt, has_time));
+        }
+        let secs = (num / 1e9).floor() as i64;
+        let nanos = ((num / 1e9 - (num / 1e9).floor()).abs() * 1e9) as u32;
+        let dt = chrono::DateTime::from_timestamp(secs, nanos.min(999_999_999))?.naive_utc();
+        let has_time = dt.time() != chrono::NaiveTime::from_hms_opt(0, 0, 0)?;
+        return Some((dt, has_time));
+    }
+    if (1e14..1e17).contains(&abs) {
+        let dt = chrono::DateTime::from_timestamp_micros(num.round() as i64)?.naive_utc();
+        let has_time = dt.time() != chrono::NaiveTime::from_hms_opt(0, 0, 0)?;
+        return Some((dt, has_time));
+    }
+    if (1e11..1e14).contains(&abs) {
+        let dt = chrono::DateTime::from_timestamp_millis(num.round() as i64)?.naive_utc();
+        let has_time = dt.time() != chrono::NaiveTime::from_hms_opt(0, 0, 0)?;
+        return Some((dt, has_time));
+    }
+    if (1e8..1e11).contains(&abs) {
+        let dt = chrono::DateTime::from_timestamp(num.round() as i64, 0)?.naive_utc();
+        let has_time = dt.time() != chrono::NaiveTime::from_hms_opt(0, 0, 0)?;
+        return Some((dt, has_time));
+    }
+
+    if (2_299_160.0..=2_600_000.0).contains(&num) {
+        let unix_secs = ((num - 2_440_587.5) * 86_400.0).round() as i64;
+        let dt = chrono::DateTime::from_timestamp(unix_secs, 0)?.naive_utc();
+        let has_time = dt.time() != chrono::NaiveTime::from_hms_opt(0, 0, 0)?;
+        return Some((dt, has_time));
+    }
+
+    if (1.0..=109_574.0).contains(&num) {
+        let whole_days = num.floor() as i64;
+        let frac = num - whole_days as f64;
+        let mut total_secs = (frac * 86_400.0).round() as i64;
+        let mut extra_days = 0i64;
+        if total_secs >= 86_400 {
+            total_secs -= 86_400;
+            extra_days = 1;
+        }
+        let day_count = whole_days + extra_days;
+        let date = if excel_epoch == "1904" {
+            NaiveDate::from_ymd_opt(1904, 1, 1)?.checked_add_signed(chrono::Duration::days(day_count))?
+        } else {
+            if day_count == 60 {
+                return None;
+            }
+            let base = if day_count < 60 {
+                NaiveDate::from_ymd_opt(1899, 12, 31)?
+            } else {
+                NaiveDate::from_ymd_opt(1899, 12, 30)?
+            };
+            base.checked_add_signed(chrono::Duration::days(day_count))?
+        };
+        let hh = (total_secs / 3600) as u32;
+        let mm = ((total_secs % 3600) / 60) as u32;
+        let ss = (total_secs % 60) as u32;
+        let time = chrono::NaiveTime::from_hms_opt(hh, mm, ss)?;
+        return Some((NaiveDateTime::new(date, time), total_secs > 0));
+    }
+
+    None
+}
+
 pub fn parse_flexible_date(val: &str, pref: &str) -> Result<NaiveDate, String> {
+    parse_flexible_date_with_epoch(val, pref, "1900")
+}
+
+pub fn parse_flexible_date_with_epoch(val: &str, pref: &str, excel_epoch: &str) -> Result<NaiveDate, String> {
     let s = val.trim();
     if s.is_empty() {
         return Err("Date is empty".to_string());
@@ -582,14 +722,18 @@ pub fn parse_flexible_date(val: &str, pref: &str) -> Result<NaiveDate, String> {
         return Err("Date contains time-of-day component".to_string());
     }
 
+    if let Some((dt, _)) = parse_numeric_datetime(s, excel_epoch) {
+        return Ok(dt.date());
+    }
+
     let formats = match pref {
-        "MM/DD/YYYY" => vec!["%m/%d/%Y", "%m-%d-%Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d %b %Y"],
-        "DD/MM/YYYY" => vec!["%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%m/%d/%Y", "%m-%d-%Y", "%Y/%m/%d", "%d %b %Y"],
-        "DD-MM-YYYY" => vec!["%d-%m-%Y", "%d/%m/%Y", "%Y-%m-%d", "%m-%d-%Y", "%m/%d/%Y", "%Y/%m/%d", "%d %b %Y"],
-        "MM-DD-YYYY" => vec!["%m-%d-%Y", "%m/%d/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%d %b %Y"],
-        "YYYY/MM/DD" => vec!["%Y/%m/%d", "%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y", "%d %b %Y"],
-        "DD MMM YYYY" => vec!["%d %b %Y", "%d %B %Y", "%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y"],
-        _ => vec!["%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y", "%m-%d-%Y", "%Y/%m/%d", "%d %b %Y"],
+        "MM/DD/YYYY" | "MM/DD/YY" => vec!["%m/%d/%Y", "%m/%d/%y", "%m-%d-%Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d.%m.%Y", "%Y.%m.%d", "%d %b %Y", "%d %b %y", "%b %d, %Y", "%Y%m%d"],
+        "DD/MM/YYYY" | "DD/MM/YY" | "DD.MM.YYYY" => vec!["%d/%m/%Y", "%d/%m/%y", "%d.%m.%Y", "%d-%m-%Y", "%Y-%m-%d", "%m/%d/%Y", "%m-%d-%Y", "%Y/%m/%d", "%Y.%m.%d", "%d %b %Y", "%d %b %y", "%b %d, %Y", "%Y%m%d"],
+        "DD-MM-YYYY" => vec!["%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y", "%Y-%m-%d", "%m/%d/%Y", "%m-%d-%Y", "%Y/%m/%d", "%d %b %Y", "%d %b %y", "%b %d, %Y", "%Y%m%d"],
+        "MM-DD-YYYY" => vec!["%m-%d-%Y", "%m/%d/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%d %b %Y", "%b %d, %Y", "%Y%m%d"],
+        "YYYY/MM/DD" | "YYYY.MM.DD" => vec!["%Y/%m/%d", "%Y.%m.%d", "%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y", "%d %b %Y", "%b %d, %Y", "%Y%m%d"],
+        "DD MMM YYYY" | "DD MMM YY" | "MMM DD, YYYY" => vec!["%d %b %Y", "%d %b %y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y", "%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y%m%d"],
+        _ => vec!["%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%m/%d/%Y", "%d/%m/%Y", "%d.%m.%Y", "%d-%m-%Y", "%m-%d-%Y", "%m/%d/%y", "%d/%m/%y", "%d %b %Y", "%d %b %y", "%b %d, %Y", "%B %d, %Y", "%Y%m%d"],
     };
 
     for fmt in formats {
@@ -597,7 +741,7 @@ pub fn parse_flexible_date(val: &str, pref: &str) -> Result<NaiveDate, String> {
             return Ok(d);
         }
     }
-    Err(format!("Could not parse '{s}' as a valid calendar date"))
+    Err(format!("Could not parse '{s}' as a valid calendar date (supports dates, Excel serials, YYYYMMDD, Julian days, Unix epochs)"))
 }
 
 pub fn validate_and_normalize_default(raw: &str, rule: &TypeCastRule) -> Result<String, String> {
@@ -627,16 +771,18 @@ pub fn validate_and_normalize_default(raw: &str, rule: &TypeCastRule) -> Result<
             }
         }
         DataType::Date => {
-            let parsed = parse_flexible_date(trimmed, &rule.date_format)?;
-            Ok(format_date_with_pref(parsed, &rule.date_format))
+            let parsed = parse_flexible_date_with_epoch(trimmed, &rule.date_format, &rule.excel_date_epoch)?;
+            Ok(format_date_with_custom(parsed, &rule.date_format, &rule.custom_date_format))
         }
         DataType::Timestamp => {
-            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+            if let Some((dt, _)) = parse_numeric_datetime(trimmed, &rule.excel_date_epoch) {
+                Ok(format!("{}Z", dt.format("%Y-%m-%dT%H:%M:%S")))
+            } else if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
                 Ok(dt.to_rfc3339())
             } else if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
                 Ok(format!("{}Z", dt.format("%Y-%m-%dT%H:%M:%S")))
             } else {
-                Err(format!("'{trimmed}' is not a valid timestamp (e.g. 2026-01-15 00:00:00 or ISO 8601)."))
+                Err(format!("'{trimmed}' is not a valid timestamp (e.g. 2026-01-15 00:00:00, ISO 8601, Excel serial, or Unix epoch)."))
             }
         }
         DataType::Boolean => {
@@ -806,25 +952,34 @@ pub fn apply_cast_to_cell(raw: &str, rule: &TypeCastRule) -> CastCellOutcome {
             }
         }
         DataType::Date => {
-            if let Ok(d) = parse_flexible_date(&val, &rule.date_format) {
-                let out = format_date_with_pref(d, &rule.date_format);
+            if let Some((dt, has_time)) = parse_numeric_datetime(&val, &rule.excel_date_epoch) {
+                let out = format_date_with_custom(dt.date(), &rule.date_format, &rule.custom_date_format);
+                return CastCellOutcome { ok: true, value: out, lossy: has_time, blank_filled: false, reason: String::new() };
+            }
+            if let Ok(d) = parse_flexible_date_with_epoch(&val, &rule.date_format, &rule.excel_date_epoch) {
+                let out = format_date_with_custom(d, &rule.date_format, &rule.custom_date_format);
                 return CastCellOutcome { ok: true, value: out, lossy: false, blank_filled: false, reason: String::new() };
             }
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&val) {
-                let out = format_date_with_pref(dt.date_naive(), &rule.date_format);
+                let out = format_date_with_custom(dt.date_naive(), &rule.date_format, &rule.custom_date_format);
                 return CastCellOutcome { ok: true, value: out, lossy: true, blank_filled: false, reason: String::new() };
             }
             if let Ok(dt) = NaiveDateTime::parse_from_str(&val, "%Y-%m-%d %H:%M:%S") {
-                let out = format_date_with_pref(dt.date(), &rule.date_format);
+                let out = format_date_with_custom(dt.date(), &rule.date_format, &rule.custom_date_format);
                 return CastCellOutcome { ok: true, value: out, lossy: true, blank_filled: false, reason: String::new() };
             }
             CastCellOutcome { ok: false, value: val, lossy: false, blank_filled: false, reason: "Unrecognized date format".to_string() }
         }
         DataType::Timestamp => {
+            if let Some((dt, _)) = parse_numeric_datetime(&val, &rule.excel_date_epoch) {
+                return CastCellOutcome { ok: true, value: format!("{}Z", dt.format("%Y-%m-%dT%H:%M:%S")), lossy: false, blank_filled: false, reason: String::new() };
+            }
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&val) {
                 CastCellOutcome { ok: true, value: dt.to_rfc3339(), lossy: false, blank_filled: false, reason: String::new() }
             } else if let Ok(dt) = NaiveDateTime::parse_from_str(&val, "%Y-%m-%d %H:%M:%S") {
                 CastCellOutcome { ok: true, value: format!("{}Z", dt.format("%Y-%m-%dT%H:%M:%S")), lossy: false, blank_filled: false, reason: String::new() }
+            } else if let Ok(d) = parse_flexible_date_with_epoch(&val, &rule.date_format, &rule.excel_date_epoch) {
+                CastCellOutcome { ok: true, value: format!("{}T00:00:00Z", d.format("%Y-%m-%d")), lossy: false, blank_filled: false, reason: String::new() }
             } else {
                 CastCellOutcome { ok: false, value: val, lossy: false, blank_filled: false, reason: "Invalid timestamp".to_string() }
             }

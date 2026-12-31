@@ -1,6 +1,6 @@
-# Meet Captain Scrub: Why I Built a Local-First, Rust-Powered Data Cleaning Engine (No More Spreadsheet Horror Stories!)
+# Meet Captain Scrub: Why We Built a Local-First, Rust-Powered Data Cleaning Engine (No More Spreadsheet Horror Stories!)
 
-> **TL;DR**: Every data team has survived the *Friday 4:55 PM Dirty CSV Incident*. I built **CleanQuery-FileScrub** — a local-first, zero-upload data scrubbing & audit workbench backed by an **8-crate pure-Rust engine** and a **React/TypeScript interactive workbench** — so your data never leaves your laptop, bad rows never sneak into production, and every single click is locked in a tamper-evident SHA-256 audit chain.
+> **TL;DR**: Every data team has survived the *Friday 4:55 PM Dirty CSV Incident*. We built **CleanQuery-FileScrub** — a local-first, zero-upload data scrubbing & audit workbench backed by an **8-crate pure-Rust engine** and a **React/TypeScript interactive workbench** — so your data never leaves your laptop, bad rows never sneak into production, and every single click is locked in a tamper-evident SHA-256 audit chain.
 
 ---
 
@@ -18,14 +18,14 @@ You open it expecting tidy rows. Instead, **The Dirty Data Villains** jump strai
 |---|---|---|---|
 | **Nullzilla** | Injects invisible `NULL`, `N/A`, `""`, and whitespace-only zombies into required IDs & amounts | *"Is that empty… or is it a string saying `'null'`?"* | Breaks joins, skews KPIs, triggers `NOT NULL` crashes downstream |
 | **Duppy the Clone** | Multiplies order `#1042` three times with slightly different timestamps | *"Double the rows, double the revenue!"* | Inflates financial totals and poisons composite primary keys |
-| **Format Goblin** | Mixes `2026-12-31`, `31/12/2026`, `Dec 31`, and `($99.50)` in the *exact same column* | *"Type safety is a myth!"* | Silent date swaps, broken numeric casts, Excel auto-format grief |
+| **Format Goblin** | Mixes `2026-12-31`, `31/12/2026`, `Dec 31`, `($99.50)`, *and* raw Excel serials like `45292` or Unix ints `1704067200` in the *exact same column* | *"Good luck guessing if `45292` is a row ID or New Year's Day!"* | Silent date swaps, 1900 vs. 1904 Mac Excel off-by-4-year shifts, broken numeric casts |
 | **Mr. Silent Corruption** | Truncates ZIP archives, swaps encodings, or quietly flips a value during a manual edit | *"Nobody will notice until the audit!"* | Unreproducible numbers and zero trail of who changed what |
 
 ---
 
 ## Episode 2: Enter Captain Scrub & The Quality Squad
 
-Instead of writing another throwaway 400-line Python script (that only works on *one* file until someone changes a column name), I built **CleanQuery-FileScrub** — *"Clean Data. Clear Answers."*
+Instead of writing another throwaway 400-line Python script (that only works on *one* file until someone changes a column name), we built **CleanQuery-FileScrub** — *"Clean Data. Clear Answers."*
 
 ![Captain Scrub transforming chaotic raw rows into crisp verified cards sealed with a golden SHA-256 padlock](./images/comic_hero.jpg)
 
@@ -73,12 +73,42 @@ CleanQuery-FileScrub is a **local-first desktop & browser workbench** organized 
 1. **Governance -> Engine Config**: Tune RAM cap (`max_ram_mb`), spill directory, output/audit/quarantine/templates folders, UI font size, and button scale — with plain-English bracketed `[help hints]` right beside every setting.
 2. **File -> Ingest & Queue**: Pick a **Rule Template mode** (*No Template*, *Use Existing Template*, or *Create New Template*) and ingest files locally while automatically logging the exact template name and path before parsing even begins.
 3. **File Health Check & Summary**: Catch truncated ZIP/Excel archives, bad encodings, and corrupt headers immediately — with the failing file's name and path logged accurately every time.
-4. **Schema & Type Casting**: Rename columns, toggle extra-space trimming, assign validated default values, pick target types & date formats, and inspect a live **side-by-side Column Profile table** on the right. Every single column-level tweak is logged to the audit trail.
+4. **Schema & Type Casting**: Rename columns, toggle extra-space trimming, assign validated default values, cast to **Date** or **Timestamp** with **15+ date presets** or a **Custom Format Pattern builder** (`YYYY YY MMMM MMM MM M DD D`) with live preview, pick the **Excel Numeric Serial Epoch (`1900` vs. `1904`)**, and inspect a live **side-by-side Column Profile table** on the right. Every single column-level tweak is logged to the audit trail.
 5. **Primary Key & Custom Checks**: Configure composite PKs and dedup policies, evaluate `NOT NULL` / `REGEX` / `MIN-MAX` / custom rules via **`+ Evaluate Rule`**, view the **active-file Column Profile table**, and check a built-in **Validation Rule Reference Guide** table explaining sample values and supported data types.
 6. **Output -> Export Cleaned File**: Produce clean output, a **Quarantine CSV** with rejected rows **grouped by reason (`[E-REJ-GRP]`)**, a **SHA-256 manifest sidecar**, and the complete audit log.
 7. **Audit Log Viewer & About Help**: Trace every step from app load to exit/error, verify the SHA-256 hash chain, and open the single-screen **Screen Help Guide** organized by parent menu (*File*, *Validation*, *Output*, etc.).
 
 ![Four-stage flat infographic: Data Sources to Shield Gate to Single-Pass Rust Engine to Outputs](./images/architecture_infographic.jpg)
+
+---
+
+## Episode 3: How Captain Scrub Defeated Excel's Hidden `45292` Date Trap (And Parquet, Avro & SQLite Too!)
+
+Ever imported an `.xlsx` spreadsheet into a pipeline and wondered why `2024-01-01` suddenly became **`45292`** (or `45292.5` for noon)?
+
+Welcome to the Format Goblin's favorite prank: **spreadsheets and binary analytics formats rarely store dates as text strings under the hood.** They store integers, floats, epoch offsets, or Julian Day numbers — and if your engine blindly calls `.to_string()`, you get cryptic numbers instead of dates!
+
+![Format Goblin hurling raw Excel serials and binary timestamps while Captain Scrub decodes them into clean custom-formatted dates](./images/comic_date_decoder.jpg)
+
+### What Was Actually Happening Under the Hood (Across 6 Formats!)
+
+While fixing Excel serial dates, our engineering team audited **every format CleanQuery-FileScrub supports** and closed the same family of silent date/time traps across both the **Web Workbench** and the **8-crate Rust engine**:
+
+| Source Format | The Hidden Villain Trick | How Captain Scrub Fixes It Now |
+|---|---|---|
+| **Excel (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`)** | Stores dates as floating-point serial days since **`1900`** (with the infamous Lotus 1-2-3 fake `1900-02-29` leap-day bug!) or legacy Mac **`1904`**, plus pure `< 1.0` time fractions | `cleanquery-formats` converts `calamine 0.27` `Data::DateTime` serials via `dt.as_f64()` + `chrono::NaiveDate`, *and* lets users toggle **`1900` vs. `1904` Excel Serial Epoch** even when numbers arrive untagged (e.g., CSV exports of raw Excel serials)! |
+| **Apache Parquet** | Binary columns store `Field::Date` (days since 1970-01-01), `TimestampMillis`, and `TimestampMicros` | Explicitly decoded in `parquet_io.rs` into exact calendar dates & timestamps instead of raw unit integers |
+| **Apache Avro** | `Value::TimeMillis` / `Value::TimeMicros` serialize as raw strings like `45000ms` or `45000000us` | Normalized cleanly into `HH:MM:SS.mmm` and `HH:MM:SS.ffffff` alongside Avro `Date` offsets |
+| **SQLite & Numeric Dumps** | Julian Day floats (`2460310.5`), compact `YYYYMMDD` ints (`20261231`), or Unix epochs in `s` / `ms` / `us` / `ns` | Smart numeric date/time detector uses exact `i64` `div_euclid`/`rem_euclid` arithmetic to decode all four Unix precisions, Julian Days, and `YYYYMMDD` ints cleanly |
+
+### Your Rules, Your Date Format (15+ Presets + Custom Pattern Builder)
+
+Need ISO `2026-01-15` for Postgres, `15/01/2026` for UK finance, `15 Jan 26` for executive reports, or `YYYYMMDD` for a legacy mainframe?
+
+In **Schema & Type Casting** (for both **Date** and **Timestamp** columns, across both the Browser Workbench and Native Desktop App), you now get:
+- **15+ instant presets** (`YYYY-MM-DD`, `DD/MM/YYYY`, `MM/DD/YYYY`, `DD MMM YYYY`, `DD MMM YY`, `MMM DD, YYYY`, `YYYYMMDD`, and more)
+- A **Custom Format Pattern Builder** supporting `YYYY`, `YY`, `MMMM`, `MMM`, `MM`, `M`, `DD`, and `D` with a **live preview** right inside the form
+- **Excel Numeric Serial Epoch (`1900` / `1904`)** selector saved straight into your **Rule Templates** and recorded in the **SHA-256 Audit Log**
 
 ---
 
@@ -190,6 +220,34 @@ Every user action and engine event links cryptographically to the previous line.
                                                +-------------------+
 ```
 
+### Diagram 5: Multi-Format Serial & Epoch Date Decoder Flow
+
+```text
+  [Excel Serial]    [Parquet Date/TS]    [Avro TimeMillis]    [SQLite Julian / Unix / YYYYMMDD]
+   45292 / .5        days / ms / us       45000ms / us         2460310.5 / 1704067200 / 20261231
+        |                   |                   |                              |
+        +-------------------+-------------------+------------------------------+
+                                                |
+                                                v
+                       +-------------------------------------------------+
+                       |  Multi-Format Decoder (cleanquery-formats/rules)|
+                       |  - Epoch Toggle: Excel 1900 (Lotus fix) / 1904  |
+                       |  - Exact i64 div_euclid/rem_euclid Unix ns->s   |
+                       |  - Julian Day & YYYYMMDD integer detection      |
+                       +------------------------+------------------------+
+                                                |
+                                                v
+                       +-------------------------------------------------+
+                       |  User Output Pattern (Date & Timestamp Columns) |
+                       |  - 15+ Presets OR Custom Tokens:                |
+                       |    YYYY  YY  MMMM  MMM  MM  M  DD  D            |
+                       |  - Saved in Rule Template + Audited in SHA-256  |
+                       +------------------------+------------------------+
+                                                |
+                                                v
+                          "2024-01-01"  |  "15 Jan 26"  |  "Dec 31, 2026"
+```
+
 ---
 
 ## Tech Stack (Zero Hand-Waving, 100% Real Crates)
@@ -226,14 +284,15 @@ Why not just ship another Electron + Python wrapper? Because **Rust changes the 
 - **Template-Driven Consistency**: Reuse cleaning schemas and validation rules across recurring vendor files with explicit pre-ingest audit tracking.
 - **Glass-Box Observability**: Every click, config tweak, column default, rename, trim, rule evaluation, and grouped rejection reason lands in the audit log.
 - **Dual Mode**: Try workflows immediately in the local **Web Workbench** (`npm run dev`), or run heavy binary formats (Parquet, Avro, ORC, Arrow, SQLite, big Excel) in the **native Rust desktop app / CLI**.
-- **Built-In Guidance**: Bracketed Engine Config explanations, single-screen Screen Help Guide, live Column Profile tables, and a Validation Rule Reference Guide right inside the forms.
+- **Built-In Guidance**: Bracketed Engine Config explanations, single-screen Screen Help Guide, live Column Profile tables, live custom date format previews, and a Validation Rule Reference Guide right inside the forms.
+- **Battle-Tested Cross-Format Dates**: Decodes Excel `1900`/`1904` serials, Parquet/Avro binary dates, SQLite Julian Days, `YYYYMMDD` ints, and Unix epochs (`s`/`ms`/`us`/`ns`) consistently across Web, Desktop, and CLI.
 
 ---
 
 ## Download, Installers & GitHub Repo
 
-- **GitHub Repository** *(replace placeholder with your live repo URL after pushing)*:  
-  `https://github.com/<your-username>/cleanquery-filescrub`
+- **GitHub Repository** *(replace placeholder with your organization's live repo URL after publishing)*:  
+  `https://github.com/<your-org>/cleanquery-filescrub`
 - **Windows & macOS Installer Pipeline**:
   ```text
   git tag v0.1.0 && git push origin v0.1.0
@@ -265,7 +324,7 @@ Why not just ship another Electron + Python wrapper? Because **Rust changes the 
 
 ## Over to You — Help Shape v0.2!
 
-I built this to kill spreadsheet nightmares and make trustworthy, local-first data scrubbing accessible to everyone — **and I'd love your brutally honest feedback!**
+We built CleanQuery-FileScrub to end spreadsheet nightmares and make trustworthy, local-first data scrubbing accessible to every data team — **and we'd love your brutally honest feedback!**
 
 ### Quick Poll Idea (for LinkedIn)
 > **Which Dirty Data Villain ruins your week the most?**
@@ -277,9 +336,9 @@ I built this to kill spreadsheet nightmares and make trustworthy, local-first da
 ### Drop a Comment!
 - Which **file format** or **validation rule** should Captain Scrub tackle next?
 - Would your team prefer a **portable no-install zip** alongside the `.exe`/`.msi`/`.dmg`?
-- What's the **wildest dirty-data bug** you've ever caught before it hit production?
+- What's the **wildest dirty-data bug** your team has ever caught before it hit production?
 
 *Clean Data. Clear Answers.*  
-Contact: `cleanquery77@protonmail.com`
+Contact our team: `cleanquery77@protonmail.com`
 
-#RustLang #DataEngineering #DataQuality #OpenSource #LocalFirst #ETL #Analytics #SoftwareArchitecture #DataCleaning #BuildInPublic
+#RustLang #DataEngineering #DataQuality #OpenSource #LocalFirst #ETL #Analytics #SoftwareArchitecture #DataCleaning #DataGovernance

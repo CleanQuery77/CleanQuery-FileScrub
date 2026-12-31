@@ -217,7 +217,17 @@ export type DateFormatOption =
   | 'DD-MM-YYYY'
   | 'MM-DD-YYYY'
   | 'YYYY/MM/DD'
-  | 'DD MMM YYYY';
+  | 'YYYY.MM.DD'
+  | 'DD.MM.YYYY'
+  | 'MM/DD/YY'
+  | 'DD/MM/YY'
+  | 'DD MMM YYYY'
+  | 'DD MMM YY'
+  | 'MMM DD, YYYY'
+  | 'YYYYMMDD'
+  | 'custom';
+
+export type ExcelDateEpoch = '1900' | '1904';
 
 export interface TypeCastRule {
   column: string;
@@ -246,6 +256,8 @@ export interface TypeCastRule {
   suffix: string;
   // Date options
   dateFormat: DateFormatOption;
+  customDateFormat?: string; // e.g. "DD/MMM/YY" or "MMMM DD, YYYY"
+  excelDateEpoch?: ExcelDateEpoch; // '1900' (Windows/Standard Excel) or '1904' (Legacy Mac Excel)
   // Boolean options
   trueTokens: string;
   falseTokens: string;

@@ -1582,6 +1582,8 @@ export function buildDefaultCastRules(session: FileSession): TypeCastRule[] {
     prefix: '',
     suffix: '',
     dateFormat: 'auto',
+    customDateFormat: '',
+    excelDateEpoch: '1900',
     trueTokens: 'true,1,yes,y',
     falseTokens: 'false,0,no,n',
   }));
@@ -1592,6 +1594,10 @@ export function collapseMultiSpaces(value: string): string {
 }
 
 const MONTH_ABBRS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+const MONTH_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+] as const;
 
 function isValidCalendarDate(year: number, month: number, day: number): boolean {
   if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
@@ -1600,10 +1606,22 @@ function isValidCalendarDate(year: number, month: number, day: number): boolean 
   return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
 }
 
-export function formatDateFromParts(year: number, month: number, day: number, fmt: DateFormatOption): string {
+export function formatDateFromParts(
+  year: number,
+  month: number,
+  day: number,
+  fmt: DateFormatOption,
+  customPattern?: string
+): string {
   const yyyy = String(year).padStart(4, '0');
+  const yy = yyyy.slice(-2);
   const mm = String(month).padStart(2, '0');
+  const m = String(month);
   const dd = String(day).padStart(2, '0');
+  const d = String(day);
+  const mmm = MONTH_ABBRS[month - 1] ?? mm;
+  const mmmm = MONTH_NAMES[month - 1] ?? mm;
+
   switch (fmt) {
     case 'MM/DD/YYYY':
       return `${mm}/${dd}/${yyyy}`;
@@ -1615,8 +1633,38 @@ export function formatDateFromParts(year: number, month: number, day: number, fm
       return `${mm}-${dd}-${yyyy}`;
     case 'YYYY/MM/DD':
       return `${yyyy}/${mm}/${dd}`;
+    case 'YYYY.MM.DD':
+      return `${yyyy}.${mm}.${dd}`;
+    case 'DD.MM.YYYY':
+      return `${dd}.${mm}.${yyyy}`;
+    case 'MM/DD/YY':
+      return `${mm}/${dd}/${yy}`;
+    case 'DD/MM/YY':
+      return `${dd}/${mm}/${yy}`;
     case 'DD MMM YYYY':
-      return `${dd} ${MONTH_ABBRS[month - 1] ?? mm} ${yyyy}`;
+      return `${dd} ${mmm} ${yyyy}`;
+    case 'DD MMM YY':
+      return `${dd} ${mmm} ${yy}`;
+    case 'MMM DD, YYYY':
+      return `${mmm} ${dd}, ${yyyy}`;
+    case 'YYYYMMDD':
+      return `${yyyy}${mm}${dd}`;
+    case 'custom': {
+      const pattern = (customPattern ?? '').trim() || 'YYYY-MM-DD';
+      return pattern.replace(/YYYY|YY|MMMM|MMM|MM|M|DD|D/g, (tok) => {
+        switch (tok) {
+          case 'YYYY': return yyyy;
+          case 'YY': return yy;
+          case 'MMMM': return mmmm;
+          case 'MMM': return mmm;
+          case 'MM': return mm;
+          case 'M': return m;
+          case 'DD': return dd;
+          case 'D': return d;
+          default: return tok;
+        }
+      });
+    }
     case 'YYYY-MM-DD':
     case 'auto':
     default:
@@ -1624,9 +1672,140 @@ export function formatDateFromParts(year: number, month: number, day: number, fm
   }
 }
 
+interface DecodedNumericDate {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  hasTime: boolean;
+  sourceKind: string;
+}
+
+function dateFromEpochMs(ms: number, sourceKind: string, forceHasTime?: boolean): DecodedNumericDate | null {
+  if (!Number.isFinite(ms)) return null;
+  const dt = new Date(ms);
+  if (Number.isNaN(dt.getTime())) return null;
+  const year = dt.getUTCFullYear();
+  if (year < 1800 || year > 2300) return null;
+  const hour = dt.getUTCHours();
+  const minute = dt.getUTCMinutes();
+  const second = dt.getUTCSeconds();
+  return {
+    year,
+    month: dt.getUTCMonth() + 1,
+    day: dt.getUTCDate(),
+    hour,
+    minute,
+    second,
+    hasTime: forceHasTime ?? (hour !== 0 || minute !== 0 || second !== 0),
+    sourceKind,
+  };
+}
+
+/**
+ * Converts numeric date/time representations used across Excel, SQLite, Parquet, Avro, ORC, JSON, and CSV:
+ * - Compact YYYYMMDD integers (e.g. 20261231)
+ * - Excel serial dates (1900 Windows epoch w/ leap bug, or 1904 legacy Mac epoch) including fractional time
+ * - SQLite Julian Day numbers (e.g. 2460310.5)
+ * - Unix epoch seconds / milliseconds / microseconds / nanoseconds
+ */
+export function parseNumericDateTime(
+  raw: string,
+  excelEpoch: '1900' | '1904' = '1900'
+): DecodedNumericDate | null {
+  const s = raw.trim();
+  if (!/^[+-]?\d+(?:\.\d+)?$/.test(s)) return null;
+  const num = Number(s);
+  if (!Number.isFinite(num)) return null;
+  const abs = Math.abs(num);
+
+  // 1. Compact 8-digit integer YYYYMMDD (e.g. 20261231)
+  if (/^\d{8}$/.test(s)) {
+    const year = Number(s.slice(0, 4));
+    const month = Number(s.slice(4, 6));
+    const day = Number(s.slice(6, 8));
+    if (year >= 1800 && year <= 2200 && isValidCalendarDate(year, month, day)) {
+      return { year, month, day, hour: 0, minute: 0, second: 0, hasTime: false, sourceKind: 'YYYYMMDD' };
+    }
+  }
+
+  // 2. Unix epoch nanoseconds (18-19 digits)
+  if (abs >= 1e17 && abs <= 9.2e18) {
+    return dateFromEpochMs(num / 1e6, 'Unix epoch ns');
+  }
+  // 3. Unix epoch microseconds (15-16 digits)
+  if (abs >= 1e14 && abs < 1e17) {
+    return dateFromEpochMs(num / 1e3, 'Unix epoch us');
+  }
+  // 4. Unix epoch milliseconds (12-14 digits)
+  if (abs >= 1e11 && abs < 1e14) {
+    return dateFromEpochMs(num, 'Unix epoch ms');
+  }
+  // 5. Unix epoch seconds (9-11 digits: ~1973..2286)
+  if (abs >= 1e8 && abs < 1e11) {
+    return dateFromEpochMs(num * 1000, 'Unix epoch s');
+  }
+
+  // 6. SQLite Julian Day number (e.g. 2460310.5 = 2024-01-01 00:00:00 UTC)
+  if (num >= 2299160.0 && num <= 2600000.0) {
+    const unixMs = (num - 2440587.5) * 86400000;
+    const hasFrac = Math.abs(num - Math.floor(num) - 0.5) > 1e-6;
+    return dateFromEpochMs(Math.round(unixMs / 1000) * 1000, 'Julian Day', hasFrac);
+  }
+
+  // 7. Excel serial date (1..=109574 covers 1900..2200)
+  if (num >= 1 && num <= 109574) {
+    const wholeDays = Math.floor(num);
+    const fracDay = num - wholeDays;
+    let totalSecs = Math.round(fracDay * 86400);
+    let extraDays = 0;
+    if (totalSecs >= 86400) {
+      totalSecs -= 86400;
+      extraDays = 1;
+    }
+    const dayCount = wholeDays + extraDays;
+    let baseMs: number;
+    if (excelEpoch === '1904') {
+      baseMs = Date.UTC(1904, 0, 1) + dayCount * 86400000;
+    } else {
+      // Excel 1900 system has the famous Lotus 1-2-3 leap-year bug (serial 60 = bogus 1900-02-29)
+      if (dayCount === 60) {
+        return null;
+      }
+      baseMs =
+        dayCount < 60
+          ? Date.UTC(1899, 11, 31) + dayCount * 86400000
+          : Date.UTC(1899, 11, 30) + dayCount * 86400000;
+    }
+    const d = new Date(baseMs);
+    const hour = Math.floor(totalSecs / 3600);
+    const minute = Math.floor((totalSecs % 3600) / 60);
+    const second = totalSecs % 60;
+    return {
+      year: d.getUTCFullYear(),
+      month: d.getUTCMonth() + 1,
+      day: d.getUTCDate(),
+      hour,
+      minute,
+      second,
+      hasTime: totalSecs > 0,
+      sourceKind: `Excel serial (${excelEpoch})`,
+    };
+  }
+
+  return null;
+}
+
+function expandTwoDigitYear(yy: number): number {
+  return yy >= 70 ? 1900 + yy : 2000 + yy;
+}
+
 function parseDateOnlyParts(
   raw: string,
-  preferredFormat: DateFormatOption
+  preferredFormat: DateFormatOption,
+  excelEpoch: '1900' | '1904' = '1900'
 ): { ok: true; year: number; month: number; day: number } | { ok: false; error: string } {
   const val = raw.trim();
   if (!val) return { ok: false, error: 'Date value is empty.' };
@@ -1638,8 +1817,14 @@ function parseDateOnlyParts(
     };
   }
 
-  // 1. YYYY-MM-DD or YYYY/MM/DD
-  const ymdMatch = /^(\d{4})([/-])(\d{1,2})\2(\d{1,2})$/.exec(val);
+  // 0. Numeric date formats: Excel serials, YYYYMMDD, SQLite Julian days, Unix epochs
+  const numeric = parseNumericDateTime(val, excelEpoch);
+  if (numeric) {
+    return { ok: true, year: numeric.year, month: numeric.month, day: numeric.day };
+  }
+
+  // 1. YYYY-MM-DD, YYYY/MM/DD, or YYYY.MM.DD
+  const ymdMatch = /^(\d{4})([/.-])(\d{1,2})\2(\d{1,2})$/.exec(val);
   if (ymdMatch) {
     const year = Number(ymdMatch[1]);
     const month = Number(ymdMatch[3]);
@@ -1650,14 +1835,17 @@ function parseDateOnlyParts(
     return { ok: true, year, month, day };
   }
 
-  // 2. DD MMM YYYY (e.g. 15 Jan 2026)
-  const monMatch = /^(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})$/.exec(val);
+  // 2. DD MMM YYYY / DD MMM YY / DD-MMM-YYYY / DD/MMM/YY
+  const monMatch = /^(\d{1,2})[\s/-]+([A-Za-z]+)[\s/-]+(\d{2}|\d{4})$/.exec(val);
   if (monMatch) {
     const day = Number(monMatch[1]);
-    const mIdx = MONTH_ABBRS.findIndex((m) => m.toLowerCase() === monMatch[2].toLowerCase());
-    const year = Number(monMatch[3]);
+    const mStr = monMatch[2].toLowerCase();
+    let mIdx = MONTH_ABBRS.findIndex((m) => m.toLowerCase() === mStr);
+    if (mIdx < 0) mIdx = MONTH_NAMES.findIndex((m) => m.toLowerCase() === mStr);
+    const rawYear = Number(monMatch[3]);
+    const year = monMatch[3].length === 2 ? expandTwoDigitYear(rawYear) : rawYear;
     if (mIdx < 0) {
-      return { ok: false, error: `Unknown month abbreviation "${monMatch[2]}".` };
+      return { ok: false, error: `Unknown month name "${monMatch[2]}".` };
     }
     if (!isValidCalendarDate(year, mIdx + 1, day)) {
       return { ok: false, error: `"${val}" is not a real calendar date.` };
@@ -1665,19 +1853,37 @@ function parseDateOnlyParts(
     return { ok: true, year, month: mIdx + 1, day };
   }
 
-  // 3. Numeric D/M/Y or M/D/Y or D-M-Y or M-D-Y
-  const dmyMatch = /^(\d{1,2})([/-])(\d{1,2})\2(\d{4})$/.exec(val);
+  // 2b. MMM DD, YYYY / MMMM DD, YYYY
+  const mdyTextMatch = /^([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})$/.exec(val);
+  if (mdyTextMatch) {
+    const mStr = mdyTextMatch[1].toLowerCase();
+    let mIdx = MONTH_ABBRS.findIndex((m) => m.toLowerCase() === mStr);
+    if (mIdx < 0) mIdx = MONTH_NAMES.findIndex((m) => m.toLowerCase() === mStr);
+    const day = Number(mdyTextMatch[2]);
+    const year = Number(mdyTextMatch[3]);
+    if (mIdx >= 0 && isValidCalendarDate(year, mIdx + 1, day)) {
+      return { ok: true, year, month: mIdx + 1, day };
+    }
+  }
+
+  // 3. Numeric D/M/Y or M/D/Y with '/', '-', or '.' and 2- or 4-digit year
+  const dmyMatch = /^(\d{1,2})([/.-])(\d{1,2})\2(\d{2}|\d{4})$/.exec(val);
   if (dmyMatch) {
     const first = Number(dmyMatch[1]);
     const sep = dmyMatch[2];
     const second = Number(dmyMatch[3]);
-    const year = Number(dmyMatch[4]);
+    const year = dmyMatch[4].length === 2 ? expandTwoDigitYear(Number(dmyMatch[4])) : Number(dmyMatch[4]);
     const preferDayFirst =
       preferredFormat === 'DD/MM/YYYY' ||
       preferredFormat === 'DD-MM-YYYY' ||
+      preferredFormat === 'DD.MM.YYYY' ||
+      preferredFormat === 'DD/MM/YY' ||
+      sep === '.' ||
       (preferredFormat === 'auto' && first > 12);
     const preferMonthFirst =
-      preferredFormat === 'MM/DD/YYYY' || preferredFormat === 'MM-DD-YYYY';
+      preferredFormat === 'MM/DD/YYYY' ||
+      preferredFormat === 'MM-DD-YYYY' ||
+      preferredFormat === 'MM/DD/YY';
 
     let month: number;
     let day: number;
@@ -1712,11 +1918,15 @@ function parseDateOnlyParts(
 
   return {
     ok: false,
-    error: `Invalid date "${val}". Use YYYY-MM-DD, MM/DD/YYYY, DD/MM/YYYY, DD-MM-YYYY, MM-DD-YYYY, YYYY/MM/DD, or DD MMM YYYY.`,
+    error: `Invalid date "${val}". Accepts calendar dates, Excel serials (e.g. 45292), YYYYMMDD ints, SQLite Julian days, or Unix epochs.`,
   };
 }
 
-export function getDefaultValueHint(targetType: DataType, dateFormat: DateFormatOption = 'auto'): string {
+export function getDefaultValueHint(
+  targetType: DataType,
+  dateFormat: DateFormatOption = 'auto',
+  customDateFormat?: string
+): string {
   switch (targetType) {
     case 'Int64':
       return 'Whole integer only (e.g. 0, -1, 100)';
@@ -1725,11 +1935,12 @@ export function getDefaultValueHint(targetType: DataType, dateFormat: DateFormat
       return 'Whole number or decimal (e.g. 0, 0.00, 12.5, -3.25)';
     case 'Date':
       if (dateFormat !== 'auto') {
-        return `Date only — e.g. ${formatDateFromParts(2026, 1, 15, dateFormat)} (${dateFormat})`;
+        const label = dateFormat === 'custom' ? (customDateFormat || 'custom') : dateFormat;
+        return `Date only — e.g. ${formatDateFromParts(2026, 1, 15, dateFormat, customDateFormat)} (${label})`;
       }
-      return 'Date only in your preferred format (e.g. 2026-01-15, 01/15/2026, 15-01-2026, 15 Jan 2026)';
+      return 'Date only (e.g. 2026-01-15, 01/15/2026, 15 Jan 2026, or Excel serial 45292)';
     case 'Timestamp':
-      return 'Date & time (e.g. 2026-01-15 00:00:00 or 2026-01-15T00:00:00Z)';
+      return 'Date & time (e.g. 2026-01-15 00:00:00, ISO 8601, Excel serial 45292.5, or Unix epoch)';
     case 'Boolean':
       return 'Boolean value (e.g. true, false, 1, 0, yes, no)';
     case 'String':
@@ -1740,13 +1951,13 @@ export function getDefaultValueHint(targetType: DataType, dateFormat: DateFormat
 
 export function validateDefaultValueForRule(
   rawDefault: string,
-  rule: Pick<TypeCastRule, 'targetType' | 'dateFormat' | 'trueTokens' | 'falseTokens'>
+  rule: Pick<TypeCastRule, 'targetType' | 'dateFormat' | 'customDateFormat' | 'excelDateEpoch' | 'trueTokens' | 'falseTokens'>
 ): { ok: true; normalized: string } | { ok: false; error: string } {
   const trimmed = rawDefault.trim();
   if (!trimmed) {
     return {
       ok: false,
-      error: `Enter a default ${rule.targetType} value (${getDefaultValueHint(rule.targetType, rule.dateFormat)}).`,
+      error: `Enter a default ${rule.targetType} value (${getDefaultValueHint(rule.targetType, rule.dateFormat, rule.customDateFormat)}).`,
     };
   }
 
@@ -1805,24 +2016,32 @@ export function validateDefaultValueForRule(
     }
 
     case 'Date': {
-      const parsed = parseDateOnlyParts(trimmed, rule.dateFormat);
+      const parsed = parseDateOnlyParts(trimmed, rule.dateFormat, rule.excelDateEpoch ?? '1900');
       if (!parsed.ok) return parsed;
       const normalized =
         rule.dateFormat === 'auto'
-          ? trimmed
-          : formatDateFromParts(parsed.year, parsed.month, parsed.day, rule.dateFormat);
+          ? formatDateFromParts(parsed.year, parsed.month, parsed.day, 'YYYY-MM-DD')
+          : formatDateFromParts(parsed.year, parsed.month, parsed.day, rule.dateFormat, rule.customDateFormat);
       return { ok: true, normalized };
     }
 
     case 'Timestamp': {
+      const numeric = parseNumericDateTime(trimmed, rule.excelDateEpoch ?? '1900');
+      if (numeric) {
+        const isoDate = formatDateFromParts(numeric.year, numeric.month, numeric.day, 'YYYY-MM-DD');
+        const hh = String(numeric.hour).padStart(2, '0');
+        const mm = String(numeric.minute).padStart(2, '0');
+        const ss = String(numeric.second).padStart(2, '0');
+        return { ok: true, normalized: `${isoDate}T${hh}:${mm}:${ss}Z` };
+      }
       const tsMatch = /^(.+?)[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i.exec(trimmed);
       if (!tsMatch) {
         return {
           ok: false,
-          error: `"${trimmed}" is not a valid Timestamp (expected date + HH:MM:SS, e.g. 2026-01-15 00:00:00 or 2026-01-15T00:00:00Z).`,
+          error: `"${trimmed}" is not a valid Timestamp (expected date + HH:MM:SS, Excel serial float, or Unix epoch).`,
         };
       }
-      const dateCheck = parseDateOnlyParts(tsMatch[1], rule.dateFormat);
+      const dateCheck = parseDateOnlyParts(tsMatch[1], rule.dateFormat, rule.excelDateEpoch ?? '1900');
       if (!dateCheck.ok) {
         return { ok: false, error: `Invalid date part in Timestamp: ${dateCheck.error}` };
       }
@@ -1960,10 +2179,20 @@ export function applyCastToCell(
   }
 
   if (rule.targetType === 'Date' || rule.targetType === 'Timestamp') {
+    const excelEpoch = rule.excelDateEpoch ?? '1900';
+
     if (rule.targetType === 'Timestamp') {
+      const numeric = parseNumericDateTime(val, excelEpoch);
+      if (numeric) {
+        const isoDate = formatDateFromParts(numeric.year, numeric.month, numeric.day, 'YYYY-MM-DD');
+        const hhStr = String(numeric.hour).padStart(2, '0');
+        const mmStr = String(numeric.minute).padStart(2, '0');
+        const ssStr = String(numeric.second).padStart(2, '0');
+        return { value: `${isoDate}T${hhStr}:${mmStr}:${ssStr}Z`, ok: true };
+      }
       const tsMatch = /^(.+?)[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i.exec(val);
       if (tsMatch) {
-        const dp = parseDateOnlyParts(tsMatch[1], rule.dateFormat);
+        const dp = parseDateOnlyParts(tsMatch[1], rule.dateFormat, excelEpoch);
         if (dp.ok) {
           const hh = Number(tsMatch[2]);
           const mm = Number(tsMatch[3]);
@@ -1978,7 +2207,7 @@ export function applyCastToCell(
           }
         }
       }
-      const dateOnly = parseDateOnlyParts(val, rule.dateFormat);
+      const dateOnly = parseDateOnlyParts(val, rule.dateFormat, excelEpoch);
       if (dateOnly.ok) {
         const isoDate = formatDateFromParts(dateOnly.year, dateOnly.month, dateOnly.day, 'YYYY-MM-DD');
         return { value: `${isoDate}T00:00:00Z`, ok: true };
@@ -1986,13 +2215,22 @@ export function applyCastToCell(
       return { value: rawValue, ok: false, reason: `Invalid timestamp "${rawValue}"` };
     }
 
+    const outFmt = rule.dateFormat === 'auto' ? 'YYYY-MM-DD' : rule.dateFormat;
+    const numeric = parseNumericDateTime(val, excelEpoch);
+    if (numeric) {
+      return {
+        value: formatDateFromParts(numeric.year, numeric.month, numeric.day, outFmt, rule.customDateFormat),
+        ok: true,
+        lossy: numeric.hasTime,
+      };
+    }
+
     const tsPrefix = /^(.+?)[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/i.exec(val);
     const dateInput = tsPrefix ? tsPrefix[1] : val;
-    const dp = parseDateOnlyParts(dateInput, rule.dateFormat);
+    const dp = parseDateOnlyParts(dateInput, rule.dateFormat, excelEpoch);
     if (dp.ok) {
-      const outFmt = rule.dateFormat === 'auto' ? 'YYYY-MM-DD' : rule.dateFormat;
       return {
-        value: formatDateFromParts(dp.year, dp.month, dp.day, outFmt),
+        value: formatDateFromParts(dp.year, dp.month, dp.day, outFmt, rule.customDateFormat),
         ok: true,
         lossy: Boolean(tsPrefix),
       };

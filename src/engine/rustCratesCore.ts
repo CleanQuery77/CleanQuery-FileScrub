@@ -427,6 +427,10 @@ pub struct TypeCastRule {
     pub suffix: String,
     #[serde(default = "default_auto")]
     pub date_format: String,
+    #[serde(default)]
+    pub custom_date_format: String,
+    #[serde(default = "default_excel_epoch")]
+    pub excel_date_epoch: String,
     #[serde(default = "default_true_tokens")]
     pub true_tokens: String,
     #[serde(default = "default_false_tokens")]
@@ -437,6 +441,7 @@ fn default_rounding() -> RoundingMode { RoundingMode::Round }
 fn default_dot() -> String { ".".to_string() }
 fn default_dec_places() -> usize { 2 }
 fn default_auto() -> String { "auto".to_string() }
+fn default_excel_epoch() -> String { "1900".to_string() }
 fn default_true_tokens() -> String { "true,1,yes,y,t".to_string() }
 fn default_false_tokens() -> String { "false,0,no,n,f".to_string() }
 
@@ -466,6 +471,8 @@ impl TypeCastRule {
             prefix: String::new(),
             suffix: String::new(),
             date_format: "auto".to_string(),
+            custom_date_format: String::new(),
+            excel_date_epoch: default_excel_epoch(),
             true_tokens: default_true_tokens(),
             false_tokens: default_false_tokens(),
         }
@@ -1182,12 +1189,43 @@ pub fn read_parquet_table(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>,
         })?;
         let vals: Vec<String> = row
             .get_column_iter()
-            .map(|(_, field)| {
-                let s = field.to_string();
-                if s == "null" {
-                    String::new()
-                } else {
-                    s.trim_matches('"').to_string()
+            .map(|(_, field)| match field {
+                parquet::record::Field::Null => String::new(),
+                parquet::record::Field::Date(days) => {
+                    chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
+                        .and_then(|epoch| epoch.checked_add_signed(chrono::Duration::days(*days as i64)))
+                        .map(|d| d.format("%Y-%m-%d").to_string())
+                        .unwrap_or_else(|| days.to_string())
+                }
+                parquet::record::Field::TimestampMillis(ms) => {
+                    chrono::DateTime::from_timestamp_millis(*ms)
+                        .map(|dt| {
+                            if dt.time() == chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap() {
+                                dt.format("%Y-%m-%d").to_string()
+                            } else {
+                                dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+                            }
+                        })
+                        .unwrap_or_else(|| ms.to_string())
+                }
+                parquet::record::Field::TimestampMicros(us) => {
+                    chrono::DateTime::from_timestamp_micros(*us)
+                        .map(|dt| {
+                            if dt.time() == chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap() {
+                                dt.format("%Y-%m-%d").to_string()
+                            } else {
+                                dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+                            }
+                        })
+                        .unwrap_or_else(|| us.to_string())
+                }
+                other => {
+                    let s = other.to_string();
+                    if s == "null" {
+                        String::new()
+                    } else {
+                        s.trim_matches('"').to_string()
+                    }
                 }
             })
             .collect();

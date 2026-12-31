@@ -149,6 +149,8 @@ function toRustTemplateJson(tpl: RuleTemplate): string {
       prefix: c.prefix,
       suffix: c.suffix,
       dateFormat: c.dateFormat,
+      customDateFormat: c.customDateFormat ?? '',
+      excelDateEpoch: c.excelDateEpoch ?? '1900',
       trueTokens: c.trueTokens,
       falseTokens: c.falseTokens,
     })),
