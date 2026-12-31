@@ -1,0 +1,311 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [7 0 R 9 0 R 11 0 R] /Count 3 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>
+endobj
+6 0 obj
+<< /Length 8202 >>
+stream
+q 0.059 0.090 0.165 rg 0.00 658.00 612.00 134.00 re f Q
+q 0.016 0.471 0.341 rg 0.00 652.00 612.00 6.00 re f Q
+BT /F2 24 Tf 1.000 1.000 1.000 rg 1 0 0 1 44.00 738.00 Tm (CLEANQUERY-FILESCRUB) Tj ET
+BT /F1 15 Tf 0.650 0.950 0.820 rg 1 0 0 1 44.00 710.00 Tm (Installation & First-Run Guide) Tj ET
+BT /F1 9.5 Tf 0.800 0.850 0.900 rg 1 0 0 1 44.00 684.00 Tm (Version 0.1.0  |  Clean Data. Clear Answers.  |  cleanquery77@protonmail.com) Tj ET
+q 0.024 0.310 0.231 rg 0.200 0.830 0.600 RG 0.8 w 436.00 696.00 132.00 48.00 re B Q
+BT /F2 8.5 Tf 1.000 1.000 1.000 rg 1 0 0 1 448.00 724.00 Tm (LOCAL-FIRST ENGINE) Tj ET
+BT /F1 8.5 Tf 0.820 0.980 0.900 rg 1 0 0 1 448.00 709.00 Tm (Windows | macOS | Web) Tj ET
+BT /F1 9.4 Tf 0.278 0.333 0.412 rg 1 0 0 1 44.00 626.00 Tm (Thank you for choosing CleanQuery-FileScrub - a local-first data cleaning, validation, and tamper-evident audit) Tj ET
+BT /F1 9.4 Tf 0.278 0.333 0.412 rg 1 0 0 1 44.00 612.80 Tm (workbench built on an 8-crate pure-Rust engine and an interactive React/TypeScript web app. This guide walks you) Tj ET
+BT /F1 9.4 Tf 0.278 0.333 0.412 rg 1 0 0 1 44.00 599.60 Tm (through installing on Windows, Apple macOS, running locally in your browser, building native installers from) Tj ET
+BT /F1 9.4 Tf 0.278 0.333 0.412 rg 1 0 0 1 44.00 586.40 Tm (source, and verifying your SHA-256 audit chain.) Tj ET
+BT /F1 9.1 Tf 0.024 0.310 0.231 rg 1 0 0 1 44.00 569.20 Tm (GitHub Repository \(replace placeholder after pushing\): https://github.com/<your-username>/cleanquery-filescrub) Tj ET
+q 0.925 0.992 0.961 rg 44.00 538.30 524.00 24.00 re f Q
+q 0.016 0.471 0.341 rg 44.00 538.30 4.00 24.00 re f Q
+BT /F2 12 Tf 0.024 0.310 0.231 rg 1 0 0 1 56.00 546.30 Tm (1.  System Requirements) Tj ET
+q 0.024 0.310 0.231 rg 0.024 0.310 0.231 RG 0.6 w 44.00 506.30 524.00 20.00 re B Q
+BT /F2 8.7 Tf 1.000 1.000 1.000 rg 1 0 0 1 50.00 512.80 Tm (Platform) Tj ET
+BT /F2 8.7 Tf 1.000 1.000 1.000 rg 1 0 0 1 174.00 512.80 Tm (Minimum Version) Tj ET
+BT /F2 8.7 Tf 1.000 1.000 1.000 rg 1 0 0 1 302.00 512.80 Tm (Disk Space) Tj ET
+BT /F2 8.7 Tf 1.000 1.000 1.000 rg 1 0 0 1 374.00 512.80 Tm (Notes) Tj ET
+q 1.000 1.000 1.000 rg 0.796 0.835 0.882 RG 0.5 w 44.00 474.30 524.00 32.00 re B Q
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 494.80 Tm (Windows Desktop App) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 168.00 506.30 m 168.00 474.30 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 174.00 494.80 Tm (Windows 10 / 11 \(64-bit\)) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 296.00 506.30 m 296.00 474.30 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 302.00 494.80 Tm (~120 MB) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 368.00 506.30 m 368.00 474.30 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 374.00 494.80 Tm (Native Rust GUI \(eframe/egui\) - no Electron) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 374.00 483.30 Tm (or Node.js required) Tj ET
+q 0.973 0.980 0.988 rg 0.796 0.835 0.882 RG 0.5 w 44.00 442.30 524.00 32.00 re B Q
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 462.80 Tm (Apple macOS Desktop App) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 168.00 474.30 m 168.00 442.30 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 174.00 462.80 Tm (macOS 11 \(Big Sur\) or later) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 296.00 474.30 m 296.00 442.30 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 302.00 462.80 Tm (~120 MB) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 368.00 474.30 m 368.00 442.30 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 374.00 462.80 Tm (Native .dmg for Apple Silicon \(M1-M4\) and) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 374.00 451.30 Tm (Intel Macs) Tj ET
+q 1.000 1.000 1.000 rg 0.796 0.835 0.882 RG 0.5 w 44.00 410.30 524.00 32.00 re B Q
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 430.80 Tm (Local Web App) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 168.00 442.30 m 168.00 410.30 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 174.00 430.80 Tm (Node.js 18+ & Modern) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 174.00 419.30 Tm (Browser) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 296.00 442.30 m 296.00 410.30 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 302.00 430.80 Tm (~250 MB) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 368.00 442.30 m 368.00 410.30 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 374.00 430.80 Tm (Runs locally on Chrome, Edge, Firefox, or) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 374.00 419.30 Tm (Safari) Tj ET
+q 0.973 0.980 0.988 rg 0.796 0.835 0.882 RG 0.5 w 44.00 378.30 524.00 32.00 re B Q
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 398.80 Tm (Build from Source \(Rust\)) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 168.00 410.30 m 168.00 378.30 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 174.00 398.80 Tm (Rust 1.78+ \(rustup\)) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 296.00 410.30 m 296.00 378.30 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 302.00 398.80 Tm (~1.5 GB cache) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 368.00 410.30 m 368.00 378.30 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 374.00 398.80 Tm (Full support: Parquet, Excel, SQLite, Avro,) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 374.00 387.30 Tm (ORC, Arrow, CSV, XML) Tj ET
+q 0.925 0.992 0.961 rg 44.00 354.30 524.00 24.00 re f Q
+q 0.016 0.471 0.341 rg 44.00 354.30 4.00 24.00 re f Q
+BT /F2 12 Tf 0.024 0.310 0.231 rg 1 0 0 1 56.00 362.30 Tm (2.  Installing on Windows \(.exe or .msi\)) Tj ET
+BT /F1 9.3 Tf 0.059 0.090 0.165 rg 1 0 0 1 48.00 340.30 Tm (1. Open the repository GitHub Releases page: https://github.com/<your-username>/cleanquery-filescrub/releases) Tj ET
+BT /F1 9.3 Tf 0.059 0.090 0.165 rg 1 0 0 1 48.00 325.30 Tm (2. Standard Wizard \(.exe\): Download cleanquery-filescrub-setup.exe \(recommended for individual desktop users\).) Tj ET
+BT /F1 9.3 Tf 0.059 0.090 0.165 rg 1 0 0 1 48.00 310.30 Tm (3. Enterprise MSI \(.msi\): Download cleanquery-filescrub.msi for IT-managed Windows deployments.) Tj ET
+BT /F1 9.3 Tf 0.059 0.090 0.165 rg 1 0 0 1 48.00 295.30 Tm (4. Double-click the downloaded installer and follow the setup wizard prompts.) Tj ET
+BT /F1 9.3 Tf 0.059 0.090 0.165 rg 1 0 0 1 48.00 280.30 Tm (5. Launch CleanQuery-FileScrub from the Start Menu or Desktop shortcut.) Tj ET
+q 0.996 0.953 0.780 rg 0.851 0.467 0.024 RG 0.8 w 44.00 225.30 524.00 48.00 re B Q
+q 0.851 0.467 0.024 rg 44.00 225.30 4.00 48.00 re f Q
+BT /F2 8.8 Tf 0.573 0.251 0.055 rg 1 0 0 1 56.00 259.30 Tm (WINDOWS SMARTSCREEN NOTE \(Unsigned Community Build\)) Tj ET
+BT /F1 8.9 Tf 0.059 0.090 0.165 rg 1 0 0 1 56.00 245.30 Tm (If Windows displays "Windows protected your PC", click "More info" -> "Run anyway". Once you push to GitHub) Tj ET
+BT /F1 8.9 Tf 0.059 0.090 0.165 rg 1 0 0 1 56.00 233.30 Tm (Releases and optionally attach a code-signing certificate in CI, this prompt disappears automatically.) Tj ET
+BT /F2 10.2 Tf 0.059 0.090 0.165 rg 1 0 0 1 44.00 213.30 Tm (Silent Enterprise Install \(Optional\)) Tj ET
+q 0.094 0.125 0.184 rg 44.00 165.70 524.00 39.60 re f Q
+q 0.016 0.471 0.341 rg 44.00 165.70 3.50 39.60 re f Q
+BT /F3 8.5 Tf 0.580 0.720 0.680 rg 1 0 0 1 56.00 191.30 Tm (# Run from an elevated PowerShell or Command Prompt) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 179.50 Tm (msiexec /i cleanquery-filescrub.msi /qn) Tj ET
+q 0.925 0.992 0.961 rg 44.00 139.70 524.00 24.00 re f Q
+q 0.016 0.471 0.341 rg 44.00 139.70 4.00 24.00 re f Q
+BT /F2 12 Tf 0.024 0.310 0.231 rg 1 0 0 1 56.00 147.70 Tm (3.  Installing on Apple macOS \(.dmg\)) Tj ET
+BT /F1 9.3 Tf 0.059 0.090 0.165 rg 1 0 0 1 48.00 125.70 Tm (1. Open the GitHub Releases page and select the matching architecture for your Mac:) Tj ET
+BT /F1 9.3 Tf 0.059 0.090 0.165 rg 1 0 0 1 48.00 110.70 Tm (* Apple Silicon \(M1 / M2 / M3 / M4\): Download the aarch64 .dmg image.) Tj ET
+BT /F1 9.3 Tf 0.059 0.090 0.165 rg 1 0 0 1 48.00 95.70 Tm (* Intel Mac: Download the x86_64 .dmg image.) Tj ET
+BT /F1 9.3 Tf 0.059 0.090 0.165 rg 1 0 0 1 48.00 80.70 Tm (2. Double-click the .dmg file to mount it in Finder.) Tj ET
+q 0.796 0.835 0.882 RG 0.6 w 44 38 m 568 38 l S Q
+BT /F1 8 Tf 0.447 0.498 0.573 rg 1 0 0 1 44 25 Tm (CleanQuery-FileScrub  *  GitHub: https://github.com/<your-username>/cleanquery-filescrub) Tj ET
+BT /F2 8 Tf 0.024 0.310 0.231 rg 1 0 0 1 514 25 Tm (Page 1 of 3) Tj ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 6 0 R >>
+endobj
+8 0 obj
+<< /Length 7038 >>
+stream
+q 0.059 0.090 0.165 rg 0.00 756.00 612.00 36.00 re f Q
+q 0.016 0.471 0.341 rg 0.00 753.00 612.00 3.00 re f Q
+BT /F2 9 Tf 1.000 1.000 1.000 rg 1 0 0 1 44.00 769.00 Tm (CleanQuery-FileScrub  |  Installation & First-Run Guide \(v0.1.0\)) Tj ET
+BT /F1 8.5 Tf 0.650 0.950 0.820 rg 1 0 0 1 452.00 769.00 Tm (Clean Data. Clear Answers.) Tj ET
+BT /F1 9.3 Tf 0.059 0.090 0.165 rg 1 0 0 1 48.00 730.00 Tm (3. Drag CleanQuery-FileScrub.app into your Applications folder.) Tj ET
+BT /F1 9.3 Tf 0.059 0.090 0.165 rg 1 0 0 1 48.00 715.00 Tm (4. Launch CleanQuery-FileScrub from Launchpad or Spotlight.) Tj ET
+q 0.996 0.953 0.780 rg 0.851 0.467 0.024 RG 0.8 w 44.00 660.00 524.00 48.00 re B Q
+q 0.851 0.467 0.024 rg 44.00 660.00 4.00 48.00 re f Q
+BT /F2 8.8 Tf 0.573 0.251 0.055 rg 1 0 0 1 56.00 694.00 Tm (MACOS GATEKEEPER NOTE \(Unsigned Open-Source Build\)) Tj ET
+BT /F1 8.9 Tf 0.059 0.090 0.165 rg 1 0 0 1 56.00 680.00 Tm (On first launch, right-click CleanQuery-FileScrub.app in Applications -> click Open -> confirm Open. If macOS) Tj ET
+BT /F1 8.9 Tf 0.059 0.090 0.165 rg 1 0 0 1 56.00 668.00 Tm (still flags the app as unverified, clear the quarantine attribute using the command below.) Tj ET
+q 0.094 0.125 0.184 rg 44.00 614.40 524.00 39.60 re f Q
+q 0.016 0.471 0.341 rg 44.00 614.40 3.50 39.60 re f Q
+BT /F3 8.5 Tf 0.580 0.720 0.680 rg 1 0 0 1 56.00 640.00 Tm (# Optional: remove macOS quarantine flag on unsigned local builds) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 628.20 Tm (xattr -cr /Applications/CleanQuery-FileScrub.app) Tj ET
+q 0.925 0.992 0.961 rg 44.00 588.40 524.00 24.00 re f Q
+q 0.016 0.471 0.341 rg 44.00 588.40 4.00 24.00 re f Q
+BT /F2 12 Tf 0.024 0.310 0.231 rg 1 0 0 1 56.00 596.40 Tm (4.  Running the Local Web App) Tj ET
+BT /F1 9.2 Tf 0.278 0.333 0.412 rg 1 0 0 1 44.00 574.40 Tm (Want to try workflows immediately in your browser with zero Rust compilation? Run the local React/Vite workbench:) Tj ET
+q 0.094 0.125 0.184 rg 44.00 464.80 524.00 98.60 re f Q
+q 0.016 0.471 0.341 rg 44.00 464.80 3.50 98.60 re f Q
+BT /F3 8.5 Tf 0.580 0.720 0.680 rg 1 0 0 1 56.00 549.40 Tm (# 1. Requires Node.js 18+ \(https://nodejs.org/\)) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 537.60 Tm (npm install) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 525.80 Tm (npm run dev) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 514.00 Tm () Tj ET
+BT /F3 8.5 Tf 0.580 0.720 0.680 rg 1 0 0 1 56.00 502.20 Tm (# 2. Open http://localhost:3000 in your browser) Tj ET
+BT /F3 8.5 Tf 0.580 0.720 0.680 rg 1 0 0 1 56.00 490.40 Tm (# Optional production build & preview:) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 478.60 Tm (npm run build && npm run preview) Tj ET
+BT /F1 9 Tf 0.278 0.333 0.412 rg 1 0 0 1 44.00 452.80 Tm (All processing in the web workbench stays 100% local in your browser. Files never leave your machine; settings and) Tj ET
+BT /F1 9 Tf 0.278 0.333 0.412 rg 1 0 0 1 44.00 440.00 Tm (templates are saved in browser localStorage.) Tj ET
+q 0.925 0.992 0.961 rg 44.00 409.20 524.00 24.00 re f Q
+q 0.016 0.471 0.341 rg 44.00 409.20 4.00 24.00 re f Q
+BT /F2 12 Tf 0.024 0.310 0.231 rg 1 0 0 1 56.00 417.20 Tm (5.  Building Native Installers from Source) Tj ET
+BT /F1 9.2 Tf 0.278 0.333 0.412 rg 1 0 0 1 44.00 395.20 Tm (Real native Windows \(.exe/.msi\) and macOS \(.app/.dmg\) installers are compiled on their target operating systems) Tj ET
+BT /F1 9.2 Tf 0.278 0.333 0.412 rg 1 0 0 1 44.00 382.20 Tm (using cargo-packager and the scripts shipped in this repository.) Tj ET
+q 0.094 0.125 0.184 rg 44.00 201.80 524.00 169.40 re f Q
+q 0.016 0.471 0.341 rg 44.00 201.80 3.50 169.40 re f Q
+BT /F3 8.5 Tf 0.580 0.720 0.680 rg 1 0 0 1 56.00 357.20 Tm (# Install Rust toolchain \(https://rustup.rs/\) and cargo-packager) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 345.40 Tm (cargo install cargo-packager --locked) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 333.60 Tm () Tj ET
+BT /F3 8.5 Tf 0.580 0.720 0.680 rg 1 0 0 1 56.00 321.80 Tm (# Fast local run \(without installer bundle\)) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 310.00 Tm (cargo run --release) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 298.20 Tm () Tj ET
+BT /F3 8.5 Tf 0.580 0.720 0.680 rg 1 0 0 1 56.00 286.40 Tm (# Package Windows installers \(.exe + .msi\) on Windows) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 274.60 Tm (.\\installers\\windows\\build_windows.ps1) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 262.80 Tm () Tj ET
+BT /F3 8.5 Tf 0.580 0.720 0.680 rg 1 0 0 1 56.00 251.00 Tm (# Package macOS installers \(.app + .dmg\) on macOS) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 239.20 Tm (chmod +x installers/macos/build_macos.sh) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 227.40 Tm (./installers/macos/build_macos.sh) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 215.60 Tm (BUILD_INTEL=1 ./installers/macos/build_macos.sh   # optional x86_64 cross-build) Tj ET
+BT /F2 10.2 Tf 0.059 0.090 0.165 rg 1 0 0 1 44.00 189.80 Tm (Automated GitHub Actions Releases) Tj ET
+BT /F1 9.1 Tf 0.278 0.333 0.412 rg 1 0 0 1 44.00 175.80 Tm (Push a version tag \(for example: git tag v0.1.0 && git push origin v0.1.0\) to trigger .github/workflows/release.yml.) Tj ET
+BT /F1 9.1 Tf 0.278 0.333 0.412 rg 1 0 0 1 44.00 162.90 Tm (GitHub Actions automatically compiles Windows \(.exe / .msi\) and macOS \(Apple Silicon aarch64 & Intel x86_64 .dmg\)) Tj ET
+BT /F1 9.1 Tf 0.278 0.333 0.412 rg 1 0 0 1 44.00 150.00 Tm (binaries and publishes them directly to GitHub Releases.) Tj ET
+q 0.925 0.992 0.961 rg 44.00 119.10 524.00 24.00 re f Q
+q 0.016 0.471 0.341 rg 44.00 119.10 4.00 24.00 re f Q
+BT /F2 12 Tf 0.024 0.310 0.231 rg 1 0 0 1 56.00 127.10 Tm (6.  First-Run Checklist & Audit Chain Verification) Tj ET
+q 0.024 0.310 0.231 rg 0.024 0.310 0.231 RG 0.6 w 44.00 87.10 524.00 20.00 re B Q
+BT /F2 8.7 Tf 1.000 1.000 1.000 rg 1 0 0 1 50.00 93.60 Tm (Step) Tj ET
+BT /F2 8.7 Tf 1.000 1.000 1.000 rg 1 0 0 1 142.00 93.60 Tm (Menu Path / Action) Tj ET
+BT /F2 8.7 Tf 1.000 1.000 1.000 rg 1 0 0 1 308.00 93.60 Tm (What It Configures or Verifies) Tj ET
+q 1.000 1.000 1.000 rg 0.796 0.835 0.882 RG 0.5 w 44.00 55.10 524.00 32.00 re B Q
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 75.60 Tm (1. Engine Config) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 136.00 87.10 m 136.00 55.10 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 142.00 75.60 Tm (Governance -> Engine Config) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 302.00 87.10 m 302.00 55.10 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 308.00 75.60 Tm (Set templates_dir, audit_dir, quarantine_dir, spill_dir,) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 308.00 64.10 Tm (max_ram_mb, font size, and button scale.) Tj ET
+q 0.796 0.835 0.882 RG 0.6 w 44 38 m 568 38 l S Q
+BT /F1 8 Tf 0.447 0.498 0.573 rg 1 0 0 1 44 25 Tm (CleanQuery-FileScrub  *  GitHub: https://github.com/<your-username>/cleanquery-filescrub) Tj ET
+BT /F2 8 Tf 0.024 0.310 0.231 rg 1 0 0 1 514 25 Tm (Page 2 of 3) Tj ET
+endstream
+endobj
+9 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 8 0 R >>
+endobj
+10 0 obj
+<< /Length 8176 >>
+stream
+q 0.059 0.090 0.165 rg 0.00 756.00 612.00 36.00 re f Q
+q 0.016 0.471 0.341 rg 0.00 753.00 612.00 3.00 re f Q
+BT /F2 9 Tf 1.000 1.000 1.000 rg 1 0 0 1 44.00 769.00 Tm (CleanQuery-FileScrub  |  Installation & First-Run Guide \(v0.1.0\)) Tj ET
+BT /F1 8.5 Tf 0.650 0.950 0.820 rg 1 0 0 1 452.00 769.00 Tm (Clean Data. Clear Answers.) Tj ET
+q 0.024 0.310 0.231 rg 0.024 0.310 0.231 RG 0.6 w 44.00 712.00 524.00 20.00 re B Q
+BT /F2 8.7 Tf 1.000 1.000 1.000 rg 1 0 0 1 50.00 718.50 Tm (Step) Tj ET
+BT /F2 8.7 Tf 1.000 1.000 1.000 rg 1 0 0 1 142.00 718.50 Tm (Menu Path / Action) Tj ET
+BT /F2 8.7 Tf 1.000 1.000 1.000 rg 1 0 0 1 308.00 718.50 Tm (What It Configures or Verifies) Tj ET
+q 0.973 0.980 0.988 rg 0.796 0.835 0.882 RG 0.5 w 44.00 680.00 524.00 32.00 re B Q
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 700.50 Tm (2. Pick Template) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 136.00 712.00 m 136.00 680.00 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 142.00 700.50 Tm (File -> Ingest & Queue) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 302.00 712.00 m 302.00 680.00 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 308.00 700.50 Tm (Select No Template, Use Existing, or Create New Template) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 308.00 689.00 Tm (before opening your file.) Tj ET
+q 1.000 1.000 1.000 rg 0.796 0.835 0.882 RG 0.5 w 44.00 648.00 524.00 32.00 re B Q
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 668.50 Tm (3. Health &) Tj ET
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 657.00 Tm (Schema) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 136.00 680.00 m 136.00 648.00 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 142.00 668.50 Tm (Schema & Type Casting) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 302.00 680.00 m 302.00 648.00 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 308.00 668.50 Tm (Review right-hand Column Profile table, renames, trim) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 308.00 657.00 Tm (spaces, defaults, and target types.) Tj ET
+q 0.973 0.980 0.988 rg 0.796 0.835 0.882 RG 0.5 w 44.00 616.00 524.00 32.00 re B Q
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 636.50 Tm (4. PK & Checks) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 136.00 648.00 m 136.00 616.00 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 142.00 636.50 Tm (Primary Key & Custom Checks) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 302.00 648.00 m 302.00 616.00 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 308.00 636.50 Tm (Set composite PK & dedup policy; click + Evaluate Rule to) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 308.00 625.00 Tm (run 02. Validation Rules.) Tj ET
+q 1.000 1.000 1.000 rg 0.796 0.835 0.882 RG 0.5 w 44.00 584.00 524.00 32.00 re B Q
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 604.50 Tm (5. Clean Export) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 136.00 616.00 m 136.00 584.00 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 142.00 604.50 Tm (Output -> Export Cleaned File) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 302.00 616.00 m 302.00 584.00 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 308.00 604.50 Tm (Writes Clean Output, Quarantine CSV \(grouped by reason\),) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 308.00 593.00 Tm (SHA-256 manifest, and audit log.) Tj ET
+q 0.973 0.980 0.988 rg 0.796 0.835 0.882 RG 0.5 w 44.00 552.00 524.00 32.00 re B Q
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 572.50 Tm (6. Verify Chain) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 136.00 584.00 m 136.00 552.00 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 142.00 572.50 Tm (Audit Log Viewer -> Verify Chain) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 302.00 584.00 m 302.00 552.00 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 308.00 572.50 Tm (Confirms the tamper-evident SHA-256 hash chain has zero) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 308.00 561.00 Tm (modified or missing lines.) Tj ET
+q 0.094 0.125 0.184 rg 44.00 508.40 524.00 39.60 re f Q
+q 0.016 0.471 0.341 rg 44.00 508.40 3.50 39.60 re f Q
+BT /F3 8.5 Tf 0.580 0.720 0.680 rg 1 0 0 1 56.00 534.00 Tm (# Verify audit log integrity via the headless Rust CLI) Tj ET
+BT /F3 8.5 Tf 0.886 0.949 0.922 rg 1 0 0 1 56.00 522.20 Tm (cleanquery-filescrub audit-verify --log ./logs/cleanquery_filescrub_audit.ndjson) Tj ET
+q 0.925 0.992 0.961 rg 44.00 482.40 524.00 24.00 re f Q
+q 0.016 0.471 0.341 rg 44.00 482.40 4.00 24.00 re f Q
+BT /F2 12 Tf 0.024 0.310 0.231 rg 1 0 0 1 56.00 490.40 Tm (7.  Quick Troubleshooting) Tj ET
+q 0.024 0.310 0.231 rg 0.024 0.310 0.231 RG 0.6 w 44.00 450.40 524.00 20.00 re B Q
+BT /F2 8.7 Tf 1.000 1.000 1.000 rg 1 0 0 1 50.00 456.90 Tm (Symptom) Tj ET
+BT /F2 8.7 Tf 1.000 1.000 1.000 rg 1 0 0 1 198.00 456.90 Tm (Likely Cause) Tj ET
+BT /F2 8.7 Tf 1.000 1.000 1.000 rg 1 0 0 1 348.00 456.90 Tm (Recommended Fix) Tj ET
+q 1.000 1.000 1.000 rg 0.796 0.835 0.882 RG 0.5 w 44.00 418.40 524.00 32.00 re B Q
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 438.90 Tm (SmartScreen / Gatekeeper) Tj ET
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 427.40 Tm (warning) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 192.00 450.40 m 192.00 418.40 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 198.00 438.90 Tm (Unsigned open-source binary) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 342.00 450.40 m 342.00 418.40 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 348.00 438.90 Tm (Follow Sections 2 & 3 \(More info -> Run anyway /) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 348.00 427.40 Tm (right-click -> Open or xattr -cr\).) Tj ET
+q 0.973 0.980 0.988 rg 0.796 0.835 0.882 RG 0.5 w 44.00 386.40 524.00 32.00 re B Q
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 406.90 Tm (Large Parquet / Avro / ORC /) Tj ET
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 395.40 Tm (XLSX) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 192.00 418.40 m 192.00 386.40 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 198.00 406.90 Tm (Browser RAM limits on binary) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 198.00 395.40 Tm (formats) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 342.00 418.40 m 342.00 386.40 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 348.00 406.90 Tm (Use the native Rust desktop app or cleanquery-cli) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 348.00 395.40 Tm (for constant-memory streaming.) Tj ET
+q 1.000 1.000 1.000 rg 0.796 0.835 0.882 RG 0.5 w 44.00 354.40 524.00 32.00 re B Q
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 374.90 Tm (Config validation error on) Tj ET
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 363.40 Tm (startup) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 192.00 386.40 m 192.00 354.40 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 198.00 374.90 Tm (Out-of-bounds value in TOML) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 342.00 386.40 m 342.00 354.40 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 348.00 374.90 Tm (Inspect cleanquery-filescrub.toml or reset values) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 348.00 363.40 Tm (in Governance -> Engine Config.) Tj ET
+q 0.973 0.980 0.988 rg 0.796 0.835 0.882 RG 0.5 w 44.00 322.40 524.00 32.00 re B Q
+BT /F2 8.5 Tf 0.059 0.090 0.165 rg 1 0 0 1 50.00 342.90 Tm (Web app port already in use) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 192.00 354.40 m 192.00 322.40 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 198.00 342.90 Tm (Another service bound to port) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 198.00 331.40 Tm (3000) Tj ET
+q 0.796 0.835 0.882 RG 0.4 w 342.00 354.40 m 342.00 322.40 l S Q
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 348.00 342.90 Tm (Stop the other process or pass --port 3001 to Vite) Tj ET
+BT /F1 8.5 Tf 0.278 0.333 0.412 rg 1 0 0 1 348.00 331.40 Tm (preview.) Tj ET
+q 0.925 0.992 0.961 rg 0.016 0.471 0.341 RG 0.7 w 44.00 268.40 524.00 42.00 re B Q
+BT /F2 9.5 Tf 0.024 0.310 0.231 rg 1 0 0 1 56.00 294.40 Tm (Need Help or Found a Dirty-Data Bug?) Tj ET
+BT /F1 8.8 Tf 0.059 0.090 0.165 rg 1 0 0 1 56.00 280.40 Tm (Reach out at cleanquery77@protonmail.com or open an issue on GitHub after publishing the repo.) Tj ET
+q 0.796 0.835 0.882 RG 0.6 w 44 38 m 568 38 l S Q
+BT /F1 8 Tf 0.447 0.498 0.573 rg 1 0 0 1 44 25 Tm (CleanQuery-FileScrub  *  GitHub: https://github.com/<your-username>/cleanquery-filescrub) Tj ET
+BT /F2 8 Tf 0.024 0.310 0.231 rg 1 0 0 1 514 25 Tm (Page 3 of 3) Tj ET
+endstream
+endobj
+11 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 10 0 R >>
+endobj
+xref
+0 12
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000134 00000 n 
+0000000204 00000 n 
+0000000279 00000 n 
+0000000347 00000 n 
+0000008601 00000 n 
+0000008747 00000 n 
+0000015837 00000 n 
+0000015983 00000 n 
+0000024212 00000 n 
+trailer
+<< /Size 12 /Root 1 0 R >>
+startxref
+24360
+%%EOF
