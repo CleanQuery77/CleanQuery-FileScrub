@@ -46,7 +46,13 @@ import { ExportForm } from './components/forms/ExportForm';
 import { ReportForm } from './components/forms/ReportForm';
 import { AuditLogForm } from './components/forms/AuditLogForm';
 import { ConfigForm } from './components/forms/ConfigForm';
-import { AboutAppForm, AboutUsForm } from './components/forms/AboutUsForm';
+import {
+  AboutAppForm,
+  AboutUsForm,
+  AboutArchitectureForm,
+  AboutFileTypesForm,
+  AboutHelpForm,
+} from './components/forms/AboutUsForm';
 import { TopMdiMenuBar } from './components/TopMdiMenuBar';
 import { ArchitectureView } from './components/views/ArchitectureView';
 import { FormatsView } from './components/views/FormatsView';
@@ -66,6 +72,9 @@ const INITIAL_WINDOWS: Record<FormId, Omit<MdiWindowState, 'zIndex'>> = {
   config: { id: 'config', title: 'Engine Config', shortTitle: 'Config', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
   about_app: { id: 'about_app', title: 'About CleanQuery-FileScrub', shortTitle: 'About App', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
   about_us: { id: 'about_us', title: 'About Us', shortTitle: 'About Us', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
+  about_architecture: { id: 'about_architecture', title: 'Product Architecture', shortTitle: 'Architecture', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
+  about_file_types: { id: 'about_file_types', title: 'Supported File Types', shortTitle: 'File Types', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
+  about_help: { id: 'about_help', title: 'Screen Help Guide', shortTitle: 'Help Guide', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
 };
 
 const shellAudit = audit.forForm('MdiShell');
@@ -1037,6 +1046,12 @@ export default function App() {
         return <AboutAppForm />;
       case 'about_us':
         return <AboutUsForm />;
+      case 'about_architecture':
+        return <AboutArchitectureForm />;
+      case 'about_file_types':
+        return <AboutFileTypesForm />;
+      case 'about_help':
+        return <AboutHelpForm />;
     }
   };
 

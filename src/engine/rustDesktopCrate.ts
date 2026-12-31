@@ -166,6 +166,9 @@ enum FormKind {
     Config,
     AboutApp,
     AboutUs,
+    AboutArchitecture,
+    AboutFileTypes,
+    AboutHelp,
 }
 
 impl FormKind {
@@ -182,6 +185,9 @@ impl FormKind {
             FormKind::Config => "Engine Config",
             FormKind::AboutApp => "About CleanQuery-FileScrub",
             FormKind::AboutUs => "About Us",
+            FormKind::AboutArchitecture => "Product Architecture",
+            FormKind::AboutFileTypes => "Supported File Types",
+            FormKind::AboutHelp => "Screen Help Guide",
         }
     }
 }
@@ -353,7 +359,12 @@ impl CleanQueryApp {
         }));
         let lifecycle = LifecycleGuard::new(audit_sink.clone());
 
-        let templates = load_all_templates(Path::new("templates"));
+        let templates_dir = if config.templates_dir.trim().is_empty() {
+            "templates"
+        } else {
+            config.templates_dir.trim()
+        };
+        let templates = load_all_templates(Path::new(templates_dir));
 
         Self {
             config_draft: config.clone(),
@@ -670,7 +681,12 @@ impl CleanQueryApp {
                 cast_rules: default_casts.clone(),
             };
             let slug = slugify(&name);
-            let tpl_path = PathBuf::from("templates").join(format!("{slug}.json"));
+            let tpl_dir = if self.config.templates_dir.trim().is_empty() {
+                "templates"
+            } else {
+                self.config.templates_dir.trim()
+            };
+            let tpl_path = PathBuf::from(tpl_dir).join(format!("{slug}.json"));
             let _ = save_template(&tpl_path, &tpl);
             self.templates.insert(0, (tpl_path, tpl));
             self.selected_template_idx = 0;
@@ -1089,6 +1105,19 @@ impl CleanQueryApp {
                                     self.open_form(FormKind::AboutUs);
                                     ui.close_menu();
                                 }
+                                ui.separator();
+                                if ui.button("Architecture").clicked() {
+                                    self.open_form(FormKind::AboutArchitecture);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Supported File Types").clicked() {
+                                    self.open_form(FormKind::AboutFileTypes);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Screen Help Guide").clicked() {
+                                    self.open_form(FormKind::AboutHelp);
+                                    ui.close_menu();
+                                }
                             });
                         });
                     });
@@ -1243,20 +1272,71 @@ impl CleanQueryApp {
             ui.add_space(10.0);
 
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(
-                    &mut self.template_mode,
-                    TemplateMode::Existing,
-                    format!("Use Existing ({})", self.templates.len()),
-                );
-                ui.selectable_value(&mut self.template_mode, TemplateMode::New, "Create New Template");
-                ui.selectable_value(&mut self.template_mode, TemplateMode::None, "No Template");
+                let tpl_cards = [
+                    (
+                        TemplateMode::Existing,
+                        format!("Use Existing ({})", self.templates.len()),
+                        "Apply a saved JSON template",
+                    ),
+                    (
+                        TemplateMode::New,
+                        "Create New Template".to_string(),
+                        "Save a reusable schema template",
+                    ),
+                    (
+                        TemplateMode::None,
+                        "No Template".to_string(),
+                        "Run ad-hoc with auto-detected types",
+                    ),
+                ];
+                for (mode, title, desc) in tpl_cards {
+                    let active = self.template_mode == mode;
+                    let fill = if active { EMERALD_PRIMARY } else { Color32::WHITE };
+                    let stroke = if active {
+                        Stroke::new(2.5, EMERALD_DARK)
+                    } else {
+                        Stroke::new(1.8, EMERALD_BORDER)
+                    };
+                    let title_color = if active { Color32::WHITE } else { EMERALD_DARK };
+                    let desc_color = if active {
+                        Color32::from_rgb(220, 252, 231)
+                    } else {
+                        SLATE_MUTED
+                    };
+                    let resp = egui::Frame::none()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(210.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(title).strong().size(fs + 1.0).color(title_color));
+                                ui.label(RichText::new(desc).size((fs - 2.0).max(11.5)).color(desc_color));
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() {
+                        self.template_mode = mode;
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                }
             });
             ui.add_space(10.0);
 
             match self.template_mode {
                 TemplateMode::Existing => {
                     if self.templates.is_empty() {
-                        ui.colored_label(AMBER_TEXT, "No saved templates found in ./templates/. Create a new template or choose No Template.");
+                        ui.colored_label(
+                            AMBER_TEXT,
+                            format!(
+                                "No saved templates found in {}. Create a new template or choose No Template.",
+                                self.config.templates_dir
+                            ),
+                        );
                     } else {
                         let cur_label = self
                             .templates
@@ -1357,12 +1437,12 @@ impl CleanQueryApp {
             } else {
                 "0% — Ready (select a file to begin ingestion)".to_string()
             };
-            ui.add(
-                egui::ProgressBar::new(self.ingest_progress.clamp(0.0, 1.0))
-                    .fill(EMERALD_PRIMARY)
-                    .desired_width(ui.available_width().max(260.0))
-                    .desired_height(22.0)
-                    .text(bar_label),
+            draw_high_contrast_progress_bar(
+                ui,
+                self.ingest_progress.clamp(0.0, 1.0),
+                EMERALD_PRIMARY,
+                &bar_label,
+                self.config.ui_font_size,
             );
             if let Some(ip) = &self.ingest_progress_info {
                 if is_ingesting || self.ingest_progress >= 1.0 {
@@ -1804,18 +1884,18 @@ impl CleanQueryApp {
                                 ));
                             });
                             ui.add_space(4.0);
-                            ui.add(
-                                egui::ProgressBar::new(cp.percent.clamp(0.0, 1.0))
-                                    .fill(if cp.aborted { RED_TEXT } else { EMERALD_PRIMARY })
-                                    .desired_width(ui.available_width().max(260.0))
-                                    .desired_height(20.0)
-                                    .text(format!(
-                                        "{:.0}% — Batch {}/{} · Col: {}",
-                                        cp.percent * 100.0,
-                                        cp.current_batch,
-                                        cp.total_batches,
-                                        cp.active_column
-                                    )),
+                            draw_high_contrast_progress_bar(
+                                ui,
+                                cp.percent.clamp(0.0, 1.0),
+                                if cp.aborted { RED_TEXT } else { EMERALD_PRIMARY },
+                                &format!(
+                                    "{:.0}% — Batch {}/{} · Col: {}",
+                                    cp.percent * 100.0,
+                                    cp.current_batch,
+                                    cp.total_batches,
+                                    cp.active_column
+                                ),
+                                self.config.ui_font_size,
                             );
                             ui.add_space(4.0);
                             ui.label(&cp.detail);
@@ -1895,7 +1975,12 @@ impl CleanQueryApp {
                 ui.end_row();
 
                 for (i, rule) in self.cast_rules.iter_mut().enumerate() {
-                    if ui.selectable_label(self.selected_cast_col_idx == i, &rule.column).clicked() {
+                    let display_col = if !rule.rename_to.trim().is_empty() && rule.rename_to.trim() != rule.column {
+                        format!("{} -> {}", rule.column, rule.rename_to.trim())
+                    } else {
+                        rule.column.clone()
+                    };
+                    if ui.selectable_label(self.selected_cast_col_idx == i, display_col).clicked() {
                         self.selected_cast_col_idx = i;
                     }
                     ui.monospace(format!("{:?}", rule.source_type));
@@ -1962,6 +2047,37 @@ impl CleanQueryApp {
                         .strong()
                         .color(EMERALD_DARK),
                 );
+                ui.add_space(4.0);
+                egui::Frame::none()
+                    .fill(EMERALD_SOFT)
+                    .stroke(Stroke::new(1.0, EMERALD_LIGHT_BORDER))
+                    .inner_margin(egui::Margin::same(10.0))
+                    .rounding(Rounding::same(5.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Rename Column to:").strong().color(EMERALD_DARK));
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut rule.rename_to)
+                                        .desired_width(240.0)
+                                        .hint_text(&rule.column),
+                                )
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                            if !rule.rename_to.trim().is_empty() && ui.button("Reset").clicked() {
+                                rule.rename_to.clear();
+                                dirty = true;
+                            }
+                        });
+                        ui.label(
+                            RichText::new("Saved directly into the active template (along with defaults) and applied on export.")
+                                .small()
+                                .color(SLATE_MUTED),
+                        );
+                    });
+                ui.add_space(4.0);
                 if let Some(warn) = lossy_warning(rule.source_type, rule.target_type) {
                     egui::Frame::none()
                         .fill(AMBER_BG)
@@ -2152,11 +2268,12 @@ impl CleanQueryApp {
                         });
                         if let Some(cp) = &self.cast_progress {
                             if cp.running {
-                                ui.add(
-                                    egui::ProgressBar::new(cp.percent.clamp(0.0, 1.0))
-                                        .fill(EMERALD_PRIMARY)
-                                        .desired_width(ui.available_width().max(240.0))
-                                        .text(format!("{} — {:.0}% ({}/{})", cp.stage, cp.percent * 100.0, cp.rows_processed, cp.total_rows)),
+                                draw_high_contrast_progress_bar(
+                                    ui,
+                                    cp.percent.clamp(0.0, 1.0),
+                                    EMERALD_PRIMARY,
+                                    &format!("{} — {:.0}% ({}/{})", cp.stage, cp.percent * 100.0, cp.rows_processed, cp.total_rows),
+                                    self.config.ui_font_size,
                                 );
                             }
                         }
@@ -2251,12 +2368,12 @@ impl CleanQueryApp {
                             ui.monospace(format!("{:.0}% ({}/{} rows)", ep.percent * 100.0, ep.rows_written, ep.total_rows));
                         });
                         ui.add_space(4.0);
-                        ui.add(
-                            egui::ProgressBar::new(ep.percent.clamp(0.0, 1.0))
-                                .fill(if ep.failed { RED_TEXT } else { EMERALD_PRIMARY })
-                                .desired_width(ui.available_width().max(260.0))
-                                .desired_height(20.0)
-                                .text(format!("{:.0}% — {:.1} MB written", ep.percent * 100.0, ep.bytes_written as f64 / (1024.0 * 1024.0))),
+                        draw_high_contrast_progress_bar(
+                            ui,
+                            ep.percent.clamp(0.0, 1.0),
+                            if ep.failed { RED_TEXT } else { EMERALD_PRIMARY },
+                            &format!("{:.0}% — {:.1} MB written", ep.percent * 100.0, ep.bytes_written as f64 / (1024.0 * 1024.0)),
+                            self.config.ui_font_size,
                         );
                         ui.add_space(4.0);
                         ui.label(&ep.detail);
@@ -2446,6 +2563,7 @@ impl CleanQueryApp {
 
             ui.add_space(14.0);
             ui.label(RichText::new("03. Directories & Audit Format").strong().color(EMERALD_DARK).size(fs + 2.0));
+            ui.horizontal(|ui| { ui.label("Templates Dir: "); ui.add(egui::TextEdit::singleline(&mut self.config_draft.templates_dir).desired_width(340.0)); });
             ui.horizontal(|ui| { ui.label("Audit Dir:     "); ui.add(egui::TextEdit::singleline(&mut self.config_draft.audit_dir).desired_width(340.0)); });
             ui.horizontal(|ui| { ui.label("Spill Dir:     "); ui.add(egui::TextEdit::singleline(&mut self.config_draft.spill_dir).desired_width(340.0)); });
             ui.horizontal(|ui| { ui.label("Quarantine Dir:"); ui.add(egui::TextEdit::singleline(&mut self.config_draft.quarantine_dir).desired_width(340.0)); });
@@ -2471,10 +2589,11 @@ impl CleanQueryApp {
                     match self.config_draft.save_toml(&self.config_path) {
                         Ok(_) => {
                             self.config = self.config_draft.clone();
+                            self.templates = load_all_templates(Path::new(self.config.templates_dir.trim()));
                             apply_cleanquery_theme(ctx, self.config.ui_font_size, self.config.ui_button_scale);
                             self.config_notice = Some(format!(
-                                "Saved cleanquery-filescrub.toml & applied ({:.0}pt font, {:.2}x button scale).",
-                                self.config.ui_font_size, self.config.ui_button_scale
+                                "Saved cleanquery-filescrub.toml & applied ({:.0}pt font, {:.2}x button scale, templates: {}).",
+                                self.config.ui_font_size, self.config.ui_button_scale, self.config.templates_dir
                             ));
                             FormAudit::new(self.audit_sink.clone(), "EngineConfig").action(format!(
                                 "Updated config: RAM {} MB, font {:.0}pt, buttons {:.2}x.",
@@ -2600,6 +2719,186 @@ impl CleanQueryApp {
                         "CleanQuery-FileScrub empowers analysts and data engineers to inspect, validate, standardize, and export critical datasets locally — with full schema governance, explicit lossy-cast approvals, and verifiable SHA-256 audit trails.",
                     );
                 });
+        });
+    }
+
+    fn render_about_architecture_body(&self, ui: &mut egui::Ui) {
+        let fs = self.config.ui_font_size;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.label(RichText::new("Product Architecture").strong().size(fs + 6.0).color(EMERALD_PRIMARY));
+            ui.label(
+                RichText::new("CleanQuery-FileScrub uses a modular 7-crate pure-Rust workspace with strict RAM caps, read-only sources, and SHA-256 hash-chain auditing.")
+                    .color(SLATE_MUTED),
+            );
+            ui.add_space(12.0);
+
+            // Visual Architecture Flow Diagram painted natively with egui::Painter
+            let diagram_w = ui.available_width().max(760.0);
+            let diagram_h = 250.0;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(diagram_w, diagram_h), egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, Rounding::same(6.0), Color32::WHITE);
+            painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.5, EMERALD_ACCENT));
+
+            let gov_rect = Rect::from_min_max(rect.min + Vec2::new(16.0, 14.0), Pos2::new(rect.max.x - 16.0, rect.min.y + 56.0));
+            painter.rect_filled(gov_rect, Rounding::same(5.0), EMERALD_SOFT);
+            painter.rect_stroke(gov_rect, Rounding::same(5.0), Stroke::new(1.2, EMERALD_BORDER));
+            painter.text(
+                gov_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Config & Template Governance (cleanquery-config · RAM Cap, Threads, Templates Dir, Spill Dir, Quarantine Dir, Audit Dir)",
+                FontId::proportional((fs - 2.0).max(11.5)),
+                EMERALD_DARK,
+            );
+
+            let stages = [
+                ("1. Input File", "Read-Only Source", false),
+                ("2. Ingest & Profile", "cleanquery-formats", true),
+                ("3. Validate & Cast", "cleanquery-rules", true),
+                ("4. Atomic Export", "cleanquery-engine", true),
+                ("5. Deliverables", "Clean + Manifest", false),
+            ];
+            let gap = 18.0;
+            let inner_w = diagram_w - 32.0 - gap * (stages.len() as f32 - 1.0);
+            let box_w = inner_w / stages.len() as f32;
+            let box_y = rect.min.y + 82.0;
+            let box_h = 84.0;
+            for (idx, (title, sub, solid)) in stages.iter().enumerate() {
+                let x = rect.min.x + 16.0 + idx as f32 * (box_w + gap);
+                let b_rect = Rect::from_min_size(Pos2::new(x, box_y), Vec2::new(box_w, box_h));
+                painter.rect_filled(b_rect, Rounding::same(6.0), if *solid { EMERALD_PRIMARY } else { Color32::WHITE });
+                painter.rect_stroke(b_rect, Rounding::same(6.0), Stroke::new(1.6, EMERALD_DARK));
+                painter.text(
+                    Pos2::new(b_rect.center().x, b_rect.center().y - 10.0),
+                    egui::Align2::CENTER_CENTER,
+                    *title,
+                    FontId::proportional((fs - 1.0).max(12.0)),
+                    if *solid { Color32::WHITE } else { EMERALD_DARK },
+                );
+                painter.text(
+                    Pos2::new(b_rect.center().x, b_rect.center().y + 12.0),
+                    egui::Align2::CENTER_CENTER,
+                    *sub,
+                    FontId::monospace((fs - 3.0).max(10.5)),
+                    if *solid { Color32::from_rgb(209, 250, 229) } else { SLATE_MUTED },
+                );
+                if idx + 1 < stages.len() {
+                    let a0 = Pos2::new(b_rect.max.x + 2.0, b_rect.center().y);
+                    let a1 = Pos2::new(b_rect.max.x + gap - 2.0, b_rect.center().y);
+                    painter.line_segment([a0, a1], Stroke::new(2.0, EMERALD_PRIMARY));
+                }
+            }
+
+            let aud_rect = Rect::from_min_max(Pos2::new(rect.min.x + 16.0, rect.max.y - 60.0), rect.max - Vec2::new(16.0, 14.0));
+            painter.rect_filled(aud_rect, Rounding::same(5.0), Color32::from_rgb(15, 23, 42));
+            painter.rect_stroke(aud_rect, Rounding::same(5.0), Stroke::new(1.2, EMERALD_PRIMARY));
+            painter.text(
+                aud_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Audit Hash-Chain & Native Rust MDI Shell (cleanquery-audit · cleanquery-core · cleanquery-desktop)",
+                FontId::proportional((fs - 2.0).max(11.5)),
+                Color32::WHITE,
+            );
+
+            ui.add_space(16.0);
+            let layers = [
+                ("cleanquery-core", "Shared domain types, ErrorCode taxonomy, TypeCastRule (with rename_to & fill_blanks), RuleTemplate, and panic hook."),
+                ("cleanquery-config", "Loads/validates cleanquery-filescrub.toml including RAM cap, templates_dir, audit_dir, spill_dir, quarantine_dir, and UI scaling."),
+                ("cleanquery-formats", "Magic-byte sniffing, streaming readers & writers (CSV, JSON/JSONL, XML, FWF, Parquet, Excel auto-split, Avro, ORC, Arrow, SQLite, Delta, Iceberg)."),
+                ("cleanquery-rules", "PK uniqueness checks, deduplication, custom validation rules, whitespace cleaning, typed blank-row defaults, and chunked progress casting."),
+                ("cleanquery-engine", "Pipeline orchestration, cached transform reuse, renamed header mapping, atomic temp-file + fsync + rename exports, manifest & quarantine."),
+                ("cleanquery-audit", "Append-only NDJSON / .log sink with PII masking and rolling SHA-256 hash-chain tamper verification."),
+                ("cleanquery-desktop / cleanquery-cli", "Pure-Rust Windows MDI workbench (eframe/egui) and headless CLI sharing the exact same engine crates."),
+            ];
+            for (name, desc) in layers {
+                egui::Frame::none()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, SLATE_BORDER))
+                    .rounding(Rounding::same(5.0))
+                    .inner_margin(egui::Margin::same(10.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(name).strong().monospace().color(EMERALD_DARK));
+                            ui.label(desc);
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+        });
+    }
+
+    fn render_about_file_types_body(&self, ui: &mut egui::Ui) {
+        let fs = self.config.ui_font_size;
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            ui.label(RichText::new("Supported File Types").strong().size(fs + 6.0).color(EMERALD_PRIMARY));
+            ui.label(RichText::new("Plain-English summary of every format supported by CleanQuery-FileScrub.").color(SLATE_MUTED));
+            ui.add_space(10.0);
+
+            let formats = [
+                ("Apache Parquet (.parquet, .pq)", "Columnar", "Compressed binary analytics format. Reads only needed columns; ideal for multi-GB files.", "5 GB Ready: Yes"),
+                ("CSV / Delimited (.csv, .tsv, .psv)", "Row / Text", "Plain-text tabular file separated by commas, tabs, or pipes. Universally supported.", "5 GB Ready: Yes"),
+                ("JSON / JSONL (.json, .jsonl, .ndjson)", "Row / Text", "Key-value records. JSONL puts one record per line for safe constant-memory streaming.", "5 GB Ready: Caveats"),
+                ("Microsoft Excel (.xlsx, .xlsm, .xlsb)", "Spreadsheet", "ZIP archive of XML sheets. Exports >1,048,575 rows auto-split into Data_1, Data_2, ...", "5 GB Ready: Auto-split"),
+                ("Delta Lake (_delta_log)", "Lakehouse", "Directory-based Parquet table with ACID transaction log for versioned snapshots.", "5 GB Ready: Yes"),
+                ("Apache Iceberg (metadata.json)", "Lakehouse", "Open Parquet table format supporting schema evolution and time-travel snapshots.", "5 GB Ready: Yes"),
+                ("Apache Avro (.avro)", "Columnar", "Row-oriented binary container with embedded schema; popular for Kafka/event interchange.", "5 GB Ready: Yes"),
+                ("Apache ORC (.orc)", "Columnar", "Stripe-based columnar format common in Hive/Spark analytical pipelines.", "5 GB Ready: Yes"),
+                ("XML (.xml)", "Row / Text", "Tag-based hierarchical text format used in banking, healthcare, and ERP feeds.", "5 GB Ready: Caveats"),
+                ("Feather / Arrow IPC (.feather, .arrow)", "Columnar", "Zero-copy binary columnar format for ultra-fast local caching and tool handoffs.", "5 GB Ready: Yes"),
+                ("Compressed Streams (.gz, .zst, .bz2)", "Row / Text", "Gzip/Zstd/Bzip2 compressed text streams decompressed on the fly without temp extraction.", "5 GB Ready: Yes"),
+                ("Fixed-Width Flat File (.dat, .fwf)", "Row / Text", "Mainframe/banking file with exact character/byte column widths defined in a template.", "5 GB Ready: Yes"),
+                ("SQLite Database (.sqlite, .db)", "Embedded DB", "Self-contained single-file SQL database for typed, queryable offline handoffs.", "5 GB Ready: Yes"),
+            ];
+            for (name, cat, desc, readiness) in formats {
+                egui::Frame::none()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, SLATE_BORDER))
+                    .rounding(Rounding::same(5.0))
+                    .inner_margin(egui::Margin::same(10.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(name).strong().color(EMERALD_DARK));
+                            ui.label(RichText::new(format!("[{cat}]")).small().color(SLATE_MUTED));
+                            ui.label(RichText::new(readiness).small().strong().color(EMERALD_PRIMARY));
+                        });
+                        ui.label(desc);
+                    });
+                ui.add_space(4.0);
+            }
+        });
+    }
+
+    fn render_about_help_body(&self, ui: &mut egui::Ui) {
+        let fs = self.config.ui_font_size;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.label(RichText::new("Screen Help Guide").strong().size(fs + 6.0).color(EMERALD_PRIMARY));
+            ui.label(RichText::new("Quick guide to every screen — what it is and what it is used for.").color(SLATE_MUTED));
+            ui.add_space(10.0);
+
+            let screens = [
+                ("File -> Ingest & Queue", "Load a dataset after picking Use Existing, Create New Template, or No Template. Streams smoothly with SHA-256 verification."),
+                ("File -> File Health Check", "Pre-flight diagnostics for encoding, BOM, ragged rows, duplicate headers, binary corruption, and suspected PII columns."),
+                ("File -> File Summary & Column Profile", "Statistical column breakdown (inferred types, nulls, distincts, min/max, whitespace) and sample rows."),
+                ("Validation -> Primary Key & Custom Checks", "Define composite PK columns, dedup policies, and custom business rules (Not Null, Regex, Min/Max, Enum, Length, Compare)."),
+                ("Validation -> Schema & Type Casting", "Rename columns (auto-synced to templates & exports), convert types safely, fill blank rows with type-validated defaults, clean spaces, preview rows, and run chunked casting with ETA."),
+                ("Output -> Export Cleaned File", "Export clean data to any supported format using renamed headers, auto-split large Excel exports, plus quarantine CSV & manifest sidecar."),
+                ("Output -> Overall Run Report", "Compliance scorecard summarizing hashes, health checks, PK duplicates, rule pass/fail counts, lossy approvals, and output artifacts."),
+                ("Governance -> Audit Log Viewer", "Tamper-evident chronological activity log with PII masking and rolling SHA-256 hash-chain verification."),
+                ("Governance -> Engine Config", "Configure RAM cap, threads, yield, Templates Dir, Audit Dir, Spill Dir, Quarantine Dir, enforcement policies, and UI font/button scaling."),
+                ("About -> Architecture / File Types / Help", "View product architecture diagram, plain-English supported file format guide, and this screen-by-screen reference."),
+            ];
+            for (title, desc) in screens {
+                egui::Frame::none()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, SLATE_BORDER))
+                    .rounding(Rounding::same(5.0))
+                    .inner_margin(egui::Margin::same(10.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(title).strong().color(EMERALD_DARK));
+                        ui.label(desc);
+                    });
+                ui.add_space(4.0);
+            }
         });
     }
 }
@@ -2844,6 +3143,9 @@ impl eframe::App for CleanQueryApp {
                             FormKind::Config => self.render_config_body(ui, ctx),
                             FormKind::AboutApp => self.render_about_app_body(ui),
                             FormKind::AboutUs => self.render_about_us_body(ui),
+                            FormKind::AboutArchitecture => self.render_about_architecture_body(ui),
+                            FormKind::AboutFileTypes => self.render_about_file_types_body(ui),
+                            FormKind::AboutHelp => self.render_about_help_body(ui),
                         });
                     });
 
@@ -3009,6 +3311,37 @@ fn load_all_templates(dir: &Path) -> Vec<(PathBuf, RuleTemplate)> {
         }
     }
     out
+}
+
+fn draw_high_contrast_progress_bar(
+    ui: &mut egui::Ui,
+    fraction: f32,
+    fill_color: Color32,
+    label: &str,
+    font_size: f32,
+) {
+    let f = fraction.clamp(0.0, 1.0);
+    let width = ui.available_width().max(260.0);
+    let height = (font_size + 14.0).max(28.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    // Dark slate unfilled track ensures bold white text is legible from 0% to 100%
+    painter.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(51, 65, 85));
+    if f > 0.0 {
+        let fill_w = (rect.width() * f).max(6.0).min(rect.width());
+        let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+        painter.rect_filled(fill_rect, Rounding::same(6.0), fill_color);
+    }
+    painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0, Color32::from_rgb(30, 41, 59)));
+
+    let text_font = FontId::proportional((font_size + 1.0).max(14.5));
+    let galley = painter.layout_no_wrap(label.to_string(), text_font.clone(), Color32::WHITE);
+    let pos = rect.center() - galley.size() * 0.5;
+    // Crisp dark shadow offset for maximum readability across dual-tone tracks
+    painter.text(pos + Vec2::new(1.0, 1.0), egui::Align2::LEFT_TOP, label, text_font.clone(), Color32::from_black_alpha(210));
+    painter.text(pos, egui::Align2::LEFT_TOP, label, text_font, Color32::WHITE);
+    painter.text(pos + Vec2::new(0.4, 0.0), egui::Align2::LEFT_TOP, label, FontId::proportional((font_size + 1.0).max(14.5)), Color32::WHITE);
 }
 
 fn format_duration_ms(ms: u64) -> String {

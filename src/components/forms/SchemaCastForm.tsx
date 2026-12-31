@@ -215,18 +215,18 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
               </div>
             </div>
 
-            <div className="relative w-full h-6 bg-slate-200 rounded-md overflow-hidden border border-slate-300 shadow-inner">
+            <div className="relative w-full h-7 bg-slate-700 rounded-md overflow-hidden border border-slate-600 shadow-inner">
               <div
                 className={`h-full transition-all duration-150 ${
                   castProgress.status === 'aborted' || castProgress.status === 'error'
                     ? 'bg-red-600'
                     : castProgress.status === 'cancelled'
-                    ? 'bg-amber-500'
+                    ? 'bg-amber-600'
                     : 'bg-[#047857]'
                 }`}
                 style={{ width: `${Math.min(100, Math.max(0, castProgress.percent))}%` }}
               />
-              <div className="absolute inset-0 flex items-center justify-center text-[12.5px] font-bold text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.85)] tracking-wide pointer-events-none">
+              <div className="absolute inset-0 flex items-center justify-center px-3 text-[13px] font-bold text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] tracking-wide pointer-events-none truncate">
                 {Math.round(castProgress.percent)}% — Batch {castProgress.currentBatch}/{castProgress.totalBatches}
                 {castProgress.activeColumn ? ` · Col: ${castProgress.activeColumn}` : ''}
               </div>
@@ -345,15 +345,22 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
                     className={`cursor-pointer ${isSel ? 'bg-emerald-50/80' : 'hover:bg-emerald-50/35'}`}
                   >
                     <td className="py-2 pl-2 pr-2 font-mono text-[12px] font-medium text-slate-900">
-                      {rule.column}
-                      {lossy && (
-                        <span
-                          className={`ml-1.5 text-[10.5px] font-sans font-medium ${
-                            rule.allowLossy ? 'text-amber-700' : 'text-red-700'
-                          }`}
-                        >
-                          {rule.allowLossy ? '(lossy ok)' : '(confirm loss)'}
-                        </span>
+                      <div>
+                        {rule.column}
+                        {lossy && (
+                          <span
+                            className={`ml-1.5 text-[10.5px] font-sans font-medium ${
+                              rule.allowLossy ? 'text-amber-700' : 'text-red-700'
+                            }`}
+                          >
+                            {rule.allowLossy ? '(lossy ok)' : '(confirm loss)'}
+                          </span>
+                        )}
+                      </div>
+                      {rule.renameTo?.trim() && rule.renameTo.trim() !== rule.column && (
+                        <div className="text-[11px] text-[#047857] font-semibold">
+                          → {rule.renameTo.trim()}
+                        </div>
                       )}
                     </td>
                     <td className="py-2 pr-2 font-mono text-[11px] text-slate-500">{rule.sourceType}</td>
@@ -425,8 +432,32 @@ export const SchemaCastForm: React.FC<SchemaCastFormProps> = ({
           <div className="lg:col-span-5 space-y-4 border-t lg:border-t-0 lg:border-l border-slate-200 pt-4 lg:pt-0 lg:pl-5">
             <div>
               <div className="text-[12px] text-[#065f46] font-medium">Casting Options for</div>
-              <div className="text-[15px] font-mono font-semibold text-slate-900">
+              <div className="text-[15px] font-mono font-semibold text-slate-900 mb-2">
                 {activeRule.column} ({activeRule.sourceType} → {activeRule.targetType})
+              </div>
+              <div className="p-2.5 bg-emerald-50/50 border border-[#10B981]/50 rounded-md space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11.5px] text-[#065f46] font-semibold">Rename Column to (optional)</span>
+                  {activeRule.renameTo?.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateCastRule(activeRule.column, { renameTo: '' })}
+                      className="text-[11px] text-slate-600 hover:text-red-700 underline"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  value={activeRule.renameTo || ''}
+                  onChange={(e) => onUpdateCastRule(activeRule.column, { renameTo: e.target.value })}
+                  placeholder={activeRule.column}
+                  className="w-full px-2.5 py-1.5 text-[12px] font-mono border border-slate-300 rounded bg-white text-slate-900"
+                />
+                <div className="text-[11px] text-slate-600">
+                  Saved to the active template (with defaults &amp; cast rules) and applied to all exported files.
+                </div>
               </div>
             </div>
 

@@ -210,7 +210,7 @@ export const TopMdiMenuBar: React.FC<TopMdiMenuBarProps> = ({
             )}
           </div>
 
-          {/* About Menu — exactly 2 items, no user image uploads */}
+          {/* About Menu */}
           <div className="relative">
             <button
               type="button"
@@ -221,12 +221,22 @@ export const TopMdiMenuBar: React.FC<TopMdiMenuBarProps> = ({
               <ChevronDown className="w-3.5 h-3.5 opacity-80" />
             </button>
             {openMenu === 'about' && (
-              <div className="absolute left-0 top-full mt-1.5 w-64 bg-white border border-[#047857]/40 rounded-md shadow-xl p-1.5 space-y-0.5 z-50">
+              <div className="absolute left-0 top-full mt-1.5 w-72 bg-white border border-[#047857]/40 rounded-md shadow-xl p-1.5 space-y-0.5 z-50">
                 <button type="button" className={itemClass} onClick={() => runAndClose(() => onOpenForm('about_app'))}>
                   <span>About CleanQuery-FileScrub</span>
                 </button>
                 <button type="button" className={itemClass} onClick={() => runAndClose(() => onOpenForm('about_us'))}>
                   <span>About Us</span>
+                </button>
+                <div className="my-1 border-t border-slate-100" />
+                <button type="button" className={itemClass} onClick={() => runAndClose(() => onOpenForm('about_architecture'))}>
+                  <span>Architecture</span>
+                </button>
+                <button type="button" className={itemClass} onClick={() => runAndClose(() => onOpenForm('about_file_types'))}>
+                  <span>Supported File Types</span>
+                </button>
+                <button type="button" className={itemClass} onClick={() => runAndClose(() => onOpenForm('about_help'))}>
+                  <span>Screen Help Guide</span>
                 </button>
               </div>
             )}

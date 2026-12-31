@@ -236,40 +236,53 @@ export const IngestForm: React.FC<IngestFormProps> = ({
           <div className="p-2 bg-red-50 border border-red-200 rounded text-[12px] text-red-700">{importError}</div>
         )}
 
-        <div className="flex flex-wrap items-center gap-1 p-0.5 bg-slate-100 rounded-md w-fit">
-          <button
-            type="button"
-            onClick={() => handleModeChange('existing')}
-            className={`px-3 py-1.5 text-[12px] font-medium rounded transition-colors whitespace-nowrap ${
-              templateChoice.mode === 'existing'
-                ? 'bg-white text-[#047857] font-semibold shadow-sm'
-                : 'text-slate-600 hover:text-[#065f46]'
-            }`}
-          >
-            Use Existing ({templates.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => handleModeChange('new')}
-            className={`px-3 py-1.5 text-[12px] font-medium rounded transition-colors whitespace-nowrap ${
-              templateChoice.mode === 'new'
-                ? 'bg-white text-[#047857] font-semibold shadow-sm'
-                : 'text-slate-600 hover:text-[#065f46]'
-            }`}
-          >
-            Create New Template
-          </button>
-          <button
-            type="button"
-            onClick={() => handleModeChange('none')}
-            className={`px-3 py-1.5 text-[12px] font-medium rounded transition-colors whitespace-nowrap ${
-              templateChoice.mode === 'none'
-                ? 'bg-white text-[#047857] font-semibold shadow-sm'
-                : 'text-slate-600 hover:text-[#065f46]'
-            }`}
-          >
-            No Template
-          </button>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {(
+            [
+              {
+                mode: 'existing' as const,
+                title: `Use Existing (${templates.length})`,
+                desc: 'Apply a saved JSON rule template to enforce consistent schemas & defaults.',
+              },
+              {
+                mode: 'new' as const,
+                title: 'Create New Template',
+                desc: 'Build a reusable template from this file’s detected columns & settings.',
+              },
+              {
+                mode: 'none' as const,
+                title: 'No Template',
+                desc: 'Run ad-hoc using auto-detected types without attaching a template.',
+              },
+            ]
+          ).map((opt) => {
+            const active = templateChoice.mode === opt.mode;
+            return (
+              <button
+                key={opt.mode}
+                type="button"
+                aria-pressed={active}
+                onClick={() => handleModeChange(opt.mode)}
+                className={`text-left px-4 py-3 rounded-md border-2 transition-all cursor-pointer shadow-sm ${
+                  active
+                    ? 'bg-[#047857] text-white border-[#065f46] ring-2 ring-[#10B981]/60'
+                    : 'bg-white text-slate-900 border-[#047857]/50 hover:bg-emerald-50 hover:border-[#047857]'
+                }`}
+              >
+                <div className={`text-[13.5px] font-bold flex items-center justify-between gap-2 ${active ? 'text-white' : 'text-[#065f46]'}`}>
+                  <span>{opt.title}</span>
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full shrink-0 border ${
+                      active ? 'bg-white border-white' : 'bg-transparent border-[#047857]'
+                    }`}
+                  />
+                </div>
+                <div className={`text-[11.5px] mt-1 leading-snug ${active ? 'text-emerald-50' : 'text-slate-600'}`}>
+                  {opt.desc}
+                </div>
+              </button>
+            );
+          })}
         </div>
 
         {templateChoice.mode === 'existing' && (
@@ -572,21 +585,24 @@ export const IngestForm: React.FC<IngestFormProps> = ({
           </div>
         </div>
 
-        <div className="w-full h-2.5 bg-slate-100 border border-slate-200 rounded overflow-hidden">
+        <div className="relative w-full h-7 bg-slate-700 border border-slate-600 rounded-md overflow-hidden shadow-inner">
           <div
             className={`h-full transition-all duration-150 ${
               progress.status === 'idle'
-                ? 'bg-slate-300'
+                ? 'bg-slate-600'
                 : progress.status === 'error'
                 ? 'bg-red-600'
                 : progress.status === 'cancelled'
-                ? 'bg-amber-500'
-                : progress.status === 'reading'
-                ? 'bg-[#10B981]'
+                ? 'bg-amber-600'
                 : 'bg-[#047857]'
             }`}
             style={{ width: `${progress.status === 'idle' ? 0 : Math.min(100, Math.max(progress.status === 'reading' ? 2 : 0, progress.percent))}%` }}
           />
+          <div className="absolute inset-0 flex items-center justify-center px-3 text-[13px] font-bold text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] tracking-wide pointer-events-none truncate">
+            {progress.status === 'idle'
+              ? '0% — Ready to ingest'
+              : `${Math.min(100, Math.round(progress.percent))}% — ${progress.rowsParsed.toLocaleString()} rows`}
+          </div>
         </div>
 
         {progress.status === 'error' && progress.errorMessage && (

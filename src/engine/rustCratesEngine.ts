@@ -1538,6 +1538,19 @@ where
     })?;
 
     let total_clean = transform.clean_rows.len();
+    let output_headers: Vec<String> = ds
+        .headers
+        .iter()
+        .map(|h| {
+            cast_rules
+                .iter()
+                .find(|r| &r.column == h)
+                .map(|r| r.rename_to.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| h.clone())
+        })
+        .collect();
     let mut last_bytes_written = 0u64;
     let stream_start = Instant::now();
 
@@ -1547,7 +1560,7 @@ where
             let (sha, bytes_w) = cleanquery_formats::writers::stream_write_text_like_file(
                 &dest,
                 fmt,
-                &ds.headers,
+                &output_headers,
                 &transform.clean_rows,
                 cancel_flag,
                 |written, bytes_so_far| {
@@ -1586,7 +1599,7 @@ where
                 let dest = out_dir.join(format!("{stem}_cleaned.parquet"));
                 let (sha, bytes_w) = cleanquery_formats::writers::stream_write_parquet_file(
                     &dest,
-                    &ds.headers,
+                    &output_headers,
                     &transform.clean_rows,
                     cancel_flag,
                     |written, bytes_so_far| {
@@ -1624,7 +1637,7 @@ where
                 let dest = out_dir.join(format!("{stem}_cleaned.feather"));
                 let (sha, bytes_w) = cleanquery_formats::writers::stream_write_arrow_ipc_file(
                     &dest,
-                    &ds.headers,
+                    &output_headers,
                     &transform.clean_rows,
                     cancel_flag,
                     |written, bytes_so_far| {
@@ -1662,7 +1675,7 @@ where
                 let table_dir = out_dir.join(format!("{stem}_cleaned_delta"));
                 let (log_file, sha, bytes_w) = cleanquery_formats::writers::stream_write_delta_table(
                     &table_dir,
-                    &ds.headers,
+                    &output_headers,
                     &transform.clean_rows,
                     cancel_flag,
                     |written, bytes_so_far| {
@@ -1705,7 +1718,7 @@ where
                 let table_dir = out_dir.join(format!("{stem}_cleaned_iceberg"));
                 let (meta_file, sha, bytes_w) = cleanquery_formats::writers::stream_write_iceberg_table(
                     &table_dir,
-                    &ds.headers,
+                    &output_headers,
                     &transform.clean_rows,
                     cancel_flag,
                     |written, bytes_so_far| {
@@ -1748,7 +1761,7 @@ where
                 let dest = out_dir.join(format!("{stem}_cleaned.orc"));
                 let (sha, bytes_w) = cleanquery_formats::writers::stream_write_orc_file(
                     &dest,
-                    &ds.headers,
+                    &output_headers,
                     &transform.clean_rows,
                     cancel_flag,
                     |written, bytes_so_far| {
@@ -1792,7 +1805,7 @@ where
                 let (sha, bytes_w) = cleanquery_formats::writers::stream_write_sqlite_file(
                     &dest,
                     stem,
-                    &ds.headers,
+                    &output_headers,
                     &transform.clean_rows,
                     cancel_flag,
                     |written, bytes_so_far| {
@@ -1836,7 +1849,7 @@ where
                 let sheet_total = (total_clean.max(1) + 1_048_575 - 1) / 1_048_575;
                 let (sha, bytes_w) = cleanquery_formats::writers::stream_write_excel_file(
                     &dest,
-                    &ds.headers,
+                    &output_headers,
                     &transform.clean_rows,
                     cancel_flag,
                     |written, bytes_so_far| {
@@ -1879,7 +1892,7 @@ where
                 let dest = out_dir.join(format!("{stem}_cleaned.avro"));
                 let (sha, bytes_w) = cleanquery_formats::writers::stream_write_avro_file(
                     &dest,
-                    &ds.headers,
+                    &output_headers,
                     &transform.clean_rows,
                     cancel_flag,
                     |written, bytes_so_far| {
@@ -1943,7 +1956,7 @@ where
 
     let quarantine_file = if !transform.rejected_rows.is_empty() {
         let mut q_headers = vec!["source_row_num".to_string(), "rejection_reason".to_string()];
-        q_headers.extend(ds.headers.clone());
+        q_headers.extend(output_headers.clone());
         let q_rows: Vec<Vec<String>> = transform
             .rejected_rows
             .iter()

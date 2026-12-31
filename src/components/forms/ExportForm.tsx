@@ -240,8 +240,11 @@ export const ExportForm: React.FC<ExportFormProps> = ({
               Cancel
             </button>
           </div>
-          <div className="w-full h-3 bg-white border border-emerald-200 rounded-full overflow-hidden">
+          <div className="relative w-full h-7 bg-slate-700 border border-slate-600 rounded-md overflow-hidden shadow-inner">
             <div className="h-full bg-[#047857] transition-all duration-150" style={{ width: `${pct}%` }} />
+            <div className="absolute inset-0 flex items-center justify-center px-3 text-[13px] font-bold text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] tracking-wide pointer-events-none truncate">
+              {pct}% — {(prepProgress?.rowsProcessed ?? 0).toLocaleString()} / {session.totalRows.toLocaleString()} rows
+            </div>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] font-mono text-slate-700 tabular-nums">
             <span>{pct}% · {(prepProgress?.rowsProcessed ?? 0).toLocaleString()} / {session.totalRows.toLocaleString()} rows</span>
@@ -257,6 +260,12 @@ export const ExportForm: React.FC<ExportFormProps> = ({
   const blockedByLossyConsent = summary.unacknowledgedLossyColumns.length > 0;
   const piiColumns = session.profiles.filter((p) => Boolean(p.piiSuspect));
   const isExporting = exportProgress?.status === 'running';
+  const renameMap = new Map(
+    castRules
+      .filter((r) => r.renameTo && r.renameTo.trim() && r.renameTo.trim() !== r.column)
+      .map((r) => [r.column, r.renameTo!.trim()])
+  );
+  const outputHeaders = session.headers.map((h) => renameMap.get(h) ?? h);
 
   const handleDryRun = () => {
     const sampleRows = Math.min(session.rows.length, Math.max(50, Math.min(5000, Math.floor(session.rows.length * 0.1))));
@@ -315,7 +324,7 @@ export const ExportForm: React.FC<ExportFormProps> = ({
           streamingToDisk: false,
         });
         const t0 = performance.now();
-        const blob = await buildMinimalXlsxBlob(session.headers, cleanRows, {
+        const blob = await buildMinimalXlsxBlob(outputHeaders, cleanRows, {
           signal: exportCancelRef.current,
           onProgress: (percent, rowsWritten, stage) => {
             const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
@@ -368,7 +377,7 @@ export const ExportForm: React.FC<ExportFormProps> = ({
         ) as 'csv' | 'json' | 'jsonl' | 'xml' | 'fwf' | 'gz';
         const res = await executeExportStreamAsync({
           format: streamFormat,
-          headers: session.headers,
+          headers: outputHeaders,
           rows: cleanRows,
           yieldMs: config.yieldMs,
           writableStream: null,
@@ -424,7 +433,7 @@ export const ExportForm: React.FC<ExportFormProps> = ({
   };
 
   const handleDownloadQuarantine = async () => {
-    const headers = ['source_row_num', 'rejection_reason', ...session.headers];
+    const headers = ['source_row_num', 'rejection_reason', ...outputHeaders];
     const rows = rejectedRows.map((r) => [String(r.rowNum), r.reason, ...r.row]);
     const outName = `${baseName}_quarantine.csv`;
     if (rows.length > 5000) {
@@ -458,7 +467,7 @@ export const ExportForm: React.FC<ExportFormProps> = ({
       })
     );
     const outName = `${baseName}_qa_masked_sample.csv`;
-    downloadTextFile(outName, serializeCsv(session.headers, maskedRows), 'text/csv;charset=utf-8');
+    downloadTextFile(outName, serializeCsv(outputHeaders, maskedRows), 'text/csv;charset=utf-8');
     formAudit.action(
       `Exported masked QA sample "${outName}" (${maskedRows.length} rows, ${piiMap.size} PII column(s) tokenized).`
     );
@@ -566,17 +575,20 @@ export const ExportForm: React.FC<ExportFormProps> = ({
               {exportProgress.percent}% ({exportProgress.rowsWritten.toLocaleString()} / {exportProgress.totalRows.toLocaleString()} rows)
             </span>
           </div>
-          <div className="w-full h-2.5 bg-white border border-emerald-200 rounded-full overflow-hidden">
+          <div className="relative w-full h-7 bg-slate-700 border border-slate-600 rounded-md overflow-hidden shadow-inner">
             <div
               className={`h-full transition-all duration-150 ${
                 exportProgress.status === 'error'
                   ? 'bg-red-600'
                   : exportProgress.status === 'cancelled'
-                    ? 'bg-amber-500'
+                    ? 'bg-amber-600'
                     : 'bg-[#047857]'
               }`}
               style={{ width: `${Math.min(100, Math.max(0, exportProgress.percent))}%` }}
             />
+            <div className="absolute inset-0 flex items-center justify-center px-3 text-[13px] font-bold text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] tracking-wide pointer-events-none truncate">
+              {Math.round(exportProgress.percent)}% — {exportProgress.rowsWritten.toLocaleString()} / {exportProgress.totalRows.toLocaleString()} rows ({formatBytes(exportProgress.bytesWritten)})
+            </div>
           </div>
           <div className="text-[12px] text-slate-700">{exportProgress.detail}</div>
           <div className="flex flex-wrap items-center gap-4 text-[11.5px] font-mono text-slate-700 tabular-nums">

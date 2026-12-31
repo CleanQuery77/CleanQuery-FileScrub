@@ -11,7 +11,10 @@ export type FormId =
   | 'audit'
   | 'config'
   | 'about_app'
-  | 'about_us';
+  | 'about_us'
+  | 'about_architecture'
+  | 'about_file_types'
+  | 'about_help';
 
 export type AuditSeverity = 'INFO' | 'WARN' | 'ERROR' | 'CRITICAL' | 'ACTION';
 
