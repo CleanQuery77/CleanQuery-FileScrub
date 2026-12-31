@@ -747,30 +747,59 @@ export default function App() {
   };
 
   const handleUpdateCastRule = (column: string, patch: Partial<TypeCastRule>) => {
+    const prevRule = castRules.find((r) => r.column === column);
+    const changes: string[] = [];
+    if (prevRule) {
+      (Object.keys(patch) as Array<keyof TypeCastRule>).forEach((key) => {
+        const oldVal = prevRule[key];
+        const newVal = patch[key];
+        if (oldVal !== newVal) {
+          const fmt = (v: unknown) =>
+            v === undefined || v === null || v === '' ? '(empty)' : String(v);
+          changes.push(`${String(key)}: "${fmt(oldVal)}" → "${fmt(newVal)}"`);
+        }
+      });
+    } else {
+      Object.entries(patch).forEach(([k, v]) => changes.push(`${k}="${String(v)}"`));
+    }
+
     setCastRules((prev) => {
       const next = prev.map((r) => (r.column === column ? { ...r, ...patch } : r));
       syncActiveTemplate({ castRules: next });
       return next;
     });
     setCastDirtySinceApply(true);
-    audit.forForm('SchemaCast').action(
-      `Updated cast rule for "${column}": ${Object.entries(patch)
-        .map(([k, v]) => `${k}=${String(v)}`)
-        .join(', ')}${appliedTemplateId ? ' (synced to active template).' : '.'}`
-    );
+
+    if (changes.length > 0) {
+      const tplNote = appliedTemplateId ? ` [template: ${appliedTemplateName ?? appliedTemplateId}]` : '';
+      audit.forForm('SchemaCast').action(
+        `Column "${column}" updated — ${changes.join('; ')}${tplNote}`
+      );
+    }
   };
 
   const handleUpdateAllCastRules = (patch: Partial<TypeCastRule>) => {
+    const affectedCols: string[] = [];
+    castRules.forEach((r) => {
+      const changed = (Object.keys(patch) as Array<keyof TypeCastRule>).some(
+        (key) => r[key] !== patch[key]
+      );
+      if (changed) affectedCols.push(r.column);
+    });
+
     setCastRules((prev) => {
       const next = prev.map((r) => ({ ...r, ...patch }));
       syncActiveTemplate({ castRules: next });
       return next;
     });
     setCastDirtySinceApply(true);
+
+    const summary = Object.entries(patch)
+      .map(([k, v]) => `${k}="${String(v)}"`)
+      .join(', ');
+    const tplNote = appliedTemplateId ? ` [template: ${appliedTemplateName ?? appliedTemplateId}]` : '';
     audit.forForm('SchemaCast').action(
-      `Updated ALL columns cast rule: ${Object.entries(patch)
-        .map(([k, v]) => `${k}=${String(v)}`)
-        .join(', ')}${appliedTemplateId ? ' (synced to active template).' : '.'}`
+      `Bulk ALL-COLUMNS update — ${summary} (${affectedCols.length}/${castRules.length} cols changed: ${affectedCols.join(', ') || 'none'})${tplNote}`
     );
   };
 
@@ -779,8 +808,21 @@ export default function App() {
     castCancelRef.current = { cancelled: false };
     setCastDirtySinceApply(false);
     const castAudit = audit.forForm('SchemaCast');
+    const ruleHighlights = castRules
+      .filter((r) => r.enabled)
+      .map((r) => {
+        const parts: string[] = [`${r.sourceType}→${r.targetType}`];
+        if (r.renameTo?.trim() && r.renameTo.trim() !== r.column) parts.push(`rename="${r.renameTo.trim()}"`);
+        if (r.fillBlanks) parts.push(`fillBlanks="${r.defaultValue}"`);
+        if (r.onFailure !== 'coerce_null') parts.push(`onFail=${r.onFailure}`);
+        if (r.collapseWhitespace) parts.push('collapseSpaces=true');
+        if (r.trimWhitespace) parts.push('trim=true');
+        if (r.allowLossy && r.lossyReason?.trim()) parts.push(`lossyOk="${r.lossyReason.trim()}"`);
+        return `${r.column}(${parts.join(', ')})`;
+      })
+      .join(' | ');
     castAudit.info(
-      `Applying ${castRules.filter((r) => r.enabled).length} schema/cast rule(s) across ${session.rows.length.toLocaleString()} rows.`
+      `Applying ${castRules.filter((r) => r.enabled).length} schema/cast rule(s) across ${session.rows.length.toLocaleString()} rows. Rules: ${ruleHighlights}`
     );
     const signature = buildTransformSignature({
       session,
@@ -1282,7 +1324,7 @@ export default function App() {
                     No form is open. Select a form from the top MDI menus (File, Validation, Output, Governance, About).
                   </span>
                 </div>
-                <div className="absolute bottom-4 right-4 w-14 h-14 rounded-md bg-white border-2 border-[#047857] p-1 shadow-xl flex items-center justify-center">
+                <div className="absolute bottom-4 right-4 w-32 h-32 rounded-lg bg-white border-2 border-[#047857] p-1.5 shadow-2xl flex items-center justify-center">
                   <img
                     src="/assets/aistudio/01_CleanQuery_Square_Vertical_Logo_300x300_f28bec0c.png"
                     alt="CleanQuery Square Branding"
@@ -1325,8 +1367,8 @@ export default function App() {
           </footer>
         </main>
       ) : (
-        <main className="flex-1 overflow-y-auto bg-slate-50 flex flex-col">
-          <div className="flex-1">
+        <main className="relative flex-1 overflow-hidden bg-slate-50 flex flex-col">
+          <div className="flex-1 overflow-y-auto pb-32">
             {topView === 'architecture' && (
               <ArchitectureView
                 onExportRustProject={() => void handleExportRustProject()}
@@ -1337,35 +1379,33 @@ export default function App() {
             {topView === 'formats' && <FormatsView />}
             {topView === 'stack' && <StackAndRisksView />}
           </div>
-          <footer className="h-12 px-4 bg-white border-t border-emerald-200 flex items-center justify-between gap-3 shrink-0">
+          <footer className="h-9 px-4 bg-white border-t border-emerald-200 flex items-center justify-between gap-3 shrink-0 pr-36">
             <div className="flex items-center gap-2 min-w-0">
               <img
                 src="/assets/aistudio/02_CleanQuery_LinkedIn_Profile_Logo_Square_300x300_bf7f0cbb.png"
                 alt="CleanQuery"
-                className="w-6 h-6 object-contain rounded-sm bg-white border border-slate-200 shrink-0"
+                className="w-5 h-5 object-contain rounded-sm bg-white border border-slate-200 shrink-0"
               />
               <span className="text-[11.5px] font-semibold text-[#065f46]">CleanQuery-FileScrub</span>
               <span className="text-[11px] text-slate-400">·</span>
               <span className="text-[11px] text-slate-500">Clean Data. Clear Answers.</span>
             </div>
-            <div className="flex items-center gap-3 shrink-0">
-              <a
-                href="https://www.linkedin.com/company/cleanquery/"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-[11px] font-medium text-[#047857] hover:underline whitespace-nowrap"
-              >
-                LinkedIn
-              </a>
-              <div className="w-9 h-9 rounded bg-white border border-[#047857]/60 p-0.5 shrink-0 flex items-center justify-center shadow-xs">
-                <img
-                  src="/assets/aistudio/01_CleanQuery_Square_Vertical_Logo_300x300_f28bec0c.png"
-                  alt="CleanQuery Square Branding"
-                  className="w-full h-full object-contain"
-                />
-              </div>
-            </div>
+            <a
+              href="https://www.linkedin.com/company/cleanquery/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-[11px] font-medium text-[#047857] hover:underline whitespace-nowrap"
+            >
+              LinkedIn
+            </a>
           </footer>
+          <div className="pointer-events-none select-none absolute bottom-2 right-3 z-30 w-[124px] h-[124px] rounded-lg bg-white border-2 border-[#047857] p-1.5 shadow-xl flex items-center justify-center">
+            <img
+              src="/assets/aistudio/01_CleanQuery_Square_Vertical_Logo_300x300_f28bec0c.png"
+              alt="CleanQuery Square Branding"
+              className="w-full h-full object-contain"
+            />
+          </div>
         </main>
       )}
     </div>

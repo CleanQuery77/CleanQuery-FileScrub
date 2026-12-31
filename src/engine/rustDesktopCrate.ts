@@ -918,10 +918,52 @@ impl CleanQueryApp {
         self.cast_cancel_flag = Some(cancel_flag);
         self.cast_rx = Some(rx);
 
+        let rules_summary: Vec<String> = cast_rules
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| {
+                let mut parts = vec![format!("target={:?}", r.target_type)];
+                if !r.rename_to.trim().is_empty() && r.rename_to.trim() != r.column {
+                    parts.push(format!("rename='{}'", r.rename_to.trim()));
+                }
+                if r.fill_blanks {
+                    parts.push(format!(
+                        "default='{}'",
+                        if r.default_value.is_empty() { "(empty)" } else { &r.default_value }
+                    ));
+                }
+                if r.on_failure != OnCastFailure::CoerceNull {
+                    parts.push(format!("onFail={:?}", r.on_failure));
+                }
+                if r.collapse_whitespace {
+                    parts.push("collapseSpaces=true".to_string());
+                }
+                if !r.trim_whitespace {
+                    parts.push("trim=false".to_string());
+                }
+                if r.strip_currency_and_commas {
+                    parts.push("stripCurrency=true".to_string());
+                }
+                if r.allow_lossy && lossy_warning(r.source_type, r.target_type).is_some() {
+                    parts.push(format!("lossyOk='{}'", r.lossy_reason.trim()));
+                }
+                if r.target_type == DataType::Date && r.date_format != "auto" {
+                    parts.push(format!("dateFmt='{}'", r.date_format));
+                }
+                format!("{} [{}]", r.column, parts.join(", "))
+            })
+            .collect();
+
         FormAudit::new(audit_sink.clone(), "SchemaCast").info(format!(
-            "Started chunked schema & type casting across {} rows ({} columns).",
+            "Started chunked schema & type casting across {} rows ({} columns). Active rules ({}): {}",
             ds.total_rows,
-            ds.headers.len()
+            ds.headers.len(),
+            rules_summary.len(),
+            if rules_summary.is_empty() {
+                "none".to_string()
+            } else {
+                rules_summary.join(" | ")
+            }
         ));
 
         std::thread::spawn(move || {
@@ -1915,6 +1957,11 @@ impl CleanQueryApp {
             return;
         }
         let mut dirty = false;
+        let mut audit_msgs: Vec<String> = Vec::new();
+        let tpl_tag = self
+            .active_template_label()
+            .map(|t| format!(" [template: {t}]"))
+            .unwrap_or_default();
 
         if let Some(tpl_label) = self.active_template_label() {
             egui::Frame::none()
@@ -2083,22 +2130,62 @@ impl CleanQueryApp {
                         )
                         .changed()
                     {
+                        let changed_cols: Vec<String> = self
+                            .cast_rules
+                            .iter()
+                            .filter(|r| r.collapse_whitespace != all_collapsed)
+                            .map(|r| r.column.clone())
+                            .collect();
                         for r in &mut self.cast_rules {
                             r.collapse_whitespace = all_collapsed;
+                        }
+                        if !changed_cols.is_empty() {
+                            audit_msgs.push(format!(
+                                "Bulk ALL-COLUMNS update — collapse_whitespace: {} -> {} ({}/{} cols changed: {}){tpl_tag}",
+                                !all_collapsed,
+                                all_collapsed,
+                                changed_cols.len(),
+                                total_cols,
+                                changed_cols.join(", ")
+                            ));
                         }
                         dirty = true;
                     }
                     ui.colored_label(EMERALD_DARK, format!("({collapse_count}/{total_cols} cols)"));
                     if ui.add(primary_button("Enable All", scale)).clicked() {
+                        let changed_cols: Vec<String> = self
+                            .cast_rules
+                            .iter()
+                            .filter(|r| !r.collapse_whitespace)
+                            .map(|r| r.column.clone())
+                            .collect();
                         for r in &mut self.cast_rules {
                             r.collapse_whitespace = true;
                         }
+                        audit_msgs.push(format!(
+                            "Bulk Enable All 'Remove extra spaces' — collapse_whitespace: true ({}/{} cols changed: {}){tpl_tag}",
+                            changed_cols.len(),
+                            total_cols,
+                            if changed_cols.is_empty() { "already enabled for all".to_string() } else { changed_cols.join(", ") }
+                        ));
                         dirty = true;
                     }
                     if ui.add(secondary_button("Disable All", scale)).clicked() {
+                        let changed_cols: Vec<String> = self
+                            .cast_rules
+                            .iter()
+                            .filter(|r| r.collapse_whitespace)
+                            .map(|r| r.column.clone())
+                            .collect();
                         for r in &mut self.cast_rules {
                             r.collapse_whitespace = false;
                         }
+                        audit_msgs.push(format!(
+                            "Bulk Disable All 'Remove extra spaces' — collapse_whitespace: false ({}/{} cols changed: {}){tpl_tag}",
+                            changed_cols.len(),
+                            total_cols,
+                            if changed_cols.is_empty() { "already disabled for all".to_string() } else { changed_cols.join(", ") }
+                        ));
                         dirty = true;
                     }
                 });
@@ -2136,6 +2223,10 @@ impl CleanQueryApp {
                     .min_size(Vec2::new(150.0, 30.0));
                     if ui.add(col_btn).clicked() {
                         self.selected_cast_col_idx = i;
+                        audit_msgs.push(format!(
+                            "Selected column '{}' for schema editing ({:?} -> {:?}){tpl_tag}",
+                            rule.column, rule.source_type, rule.target_type
+                        ));
                     }
                     ui.monospace(format!("{:?}", rule.source_type));
                     let prev_target = rule.target_type;
@@ -2158,9 +2249,20 @@ impl CleanQueryApp {
                             }
                         });
                     if rule.target_type != prev_target {
+                        let prev_lossy = rule.allow_lossy;
                         rule.allow_lossy = lossy_warning(rule.source_type, rule.target_type).is_none();
+                        let lossy_note = if rule.allow_lossy != prev_lossy {
+                            format!(", allow_lossy: {} -> {}", prev_lossy, rule.allow_lossy)
+                        } else {
+                            String::new()
+                        };
+                        audit_msgs.push(format!(
+                            "Column '{}': target_type: {:?} -> {:?}{lossy_note}{tpl_tag}",
+                            rule.column, prev_target, rule.target_type
+                        ));
                         dirty = true;
                     }
+                    let prev_fail = rule.on_failure;
                     egui::ComboBox::from_id_salt(("cast_fail", i))
                         .selected_text(format!("{:?}", rule.on_failure))
                         .width(160.0)
@@ -2177,10 +2279,29 @@ impl CleanQueryApp {
                                 }
                             }
                         });
+                    if rule.on_failure != prev_fail {
+                        audit_msgs.push(format!(
+                            "Column '{}': on_failure: {:?} -> {:?}{tpl_tag}",
+                            rule.column, prev_fail, rule.on_failure
+                        ));
+                    }
+                    let prev_fill = rule.fill_blanks;
                     if ui.checkbox(&mut rule.fill_blanks, "Default").changed() {
+                        audit_msgs.push(format!(
+                            "Column '{}': fill_blanks: {} -> {} (default_value='{}'){tpl_tag}",
+                            rule.column,
+                            prev_fill,
+                            rule.fill_blanks,
+                            if rule.default_value.is_empty() { "(empty)" } else { &rule.default_value }
+                        ));
                         dirty = true;
                     }
+                    let prev_collapse = rule.collapse_whitespace;
                     if ui.checkbox(&mut rule.collapse_whitespace, "2+ -> 1").changed() {
+                        audit_msgs.push(format!(
+                            "Column '{}': collapse_whitespace (remove extra spaces): {} -> {}{tpl_tag}",
+                            rule.column, prev_collapse, rule.collapse_whitespace
+                        ));
                         dirty = true;
                     }
                     if lossy_warning(rule.source_type, rule.target_type).is_some() {
@@ -2210,6 +2331,7 @@ impl CleanQueryApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Rename Column to:").strong().color(EMERALD_DARK));
+                            let prev_rename = rule.rename_to.clone();
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(&mut rule.rename_to)
@@ -2217,11 +2339,23 @@ impl CleanQueryApp {
                                         .hint_text(&rule.column),
                                 )
                                 .changed()
+                                && rule.rename_to != prev_rename
                             {
+                                let old_lbl = if prev_rename.is_empty() { "(empty)" } else { &prev_rename };
+                                let new_lbl = if rule.rename_to.is_empty() { "(empty)" } else { &rule.rename_to };
+                                audit_msgs.push(format!(
+                                    "Column '{}': rename_to: \"{}\" -> \"{}\"{tpl_tag}",
+                                    rule.column, old_lbl, new_lbl
+                                ));
                                 dirty = true;
                             }
                             if !rule.rename_to.trim().is_empty() && ui.button("Reset").clicked() {
+                                let old_lbl = rule.rename_to.clone();
                                 rule.rename_to.clear();
+                                audit_msgs.push(format!(
+                                    "Column '{}': rename_to reset: \"{}\" -> \"(empty)\"{tpl_tag}",
+                                    rule.column, old_lbl
+                                ));
                                 dirty = true;
                             }
                         });
@@ -2240,13 +2374,27 @@ impl CleanQueryApp {
                         .rounding(Rounding::same(5.0))
                         .show(ui, |ui| {
                             ui.colored_label(AMBER_TEXT, warn);
+                            let prev_lossy = rule.allow_lossy;
                             if ui.checkbox(&mut rule.allow_lossy, "I am OK with potential data loss").changed() {
+                                audit_msgs.push(format!(
+                                    "Column '{}': allow_lossy: {} -> {}{tpl_tag}",
+                                    rule.column, prev_lossy, rule.allow_lossy
+                                ));
                                 dirty = true;
                             }
                             if rule.allow_lossy {
                                 ui.horizontal(|ui| {
                                     ui.label("Approval reason:");
-                                    if ui.add(egui::TextEdit::singleline(&mut rule.lossy_reason).desired_width(340.0)).changed() {
+                                    let prev_reason = rule.lossy_reason.clone();
+                                    if ui.add(egui::TextEdit::singleline(&mut rule.lossy_reason).desired_width(340.0)).changed()
+                                        && rule.lossy_reason != prev_reason
+                                    {
+                                        let old_lbl = if prev_reason.is_empty() { "(empty)" } else { &prev_reason };
+                                        let new_lbl = if rule.lossy_reason.is_empty() { "(empty)" } else { &rule.lossy_reason };
+                                        audit_msgs.push(format!(
+                                            "Column '{}': lossy_reason: \"{}\" -> \"{}\"{tpl_tag}",
+                                            rule.column, old_lbl, new_lbl
+                                        ));
                                         dirty = true;
                                     }
                                 });
@@ -2254,6 +2402,7 @@ impl CleanQueryApp {
                         });
                 }
                 if rule.target_type == DataType::Int64 {
+                    let prev_round = rule.rounding_mode;
                     ui.horizontal(|ui| {
                         ui.label("Rounding:");
                         egui::ComboBox::from_id_salt("round_mode_combo")
@@ -2267,19 +2416,48 @@ impl CleanQueryApp {
                                 }
                             });
                     });
+                    if rule.rounding_mode != prev_round {
+                        audit_msgs.push(format!(
+                            "Column '{}': rounding_mode: {:?} -> {:?}{tpl_tag}",
+                            rule.column, prev_round, rule.rounding_mode
+                        ));
+                    }
                 }
+                let prev_strip = rule.strip_currency_and_commas;
                 if ui.checkbox(&mut rule.strip_currency_and_commas, "Strip currency symbols & commas").changed() {
+                    audit_msgs.push(format!(
+                        "Column '{}': strip_currency_and_commas: {} -> {}{tpl_tag}",
+                        rule.column, prev_strip, rule.strip_currency_and_commas
+                    ));
                     dirty = true;
                 }
+                let prev_trim = rule.trim_whitespace;
                 if ui.checkbox(&mut rule.trim_whitespace, "Trim leading & trailing whitespace").changed() {
+                    audit_msgs.push(format!(
+                        "Column '{}': trim_whitespace: {} -> {}{tpl_tag}",
+                        rule.column, prev_trim, rule.trim_whitespace
+                    ));
                     dirty = true;
                 }
+                let prev_collapse_opt = rule.collapse_whitespace;
                 if ui.checkbox(&mut rule.collapse_whitespace, "Remove extra spaces (double, triple+ -> single space)").changed() {
+                    audit_msgs.push(format!(
+                        "Column '{}': collapse_whitespace (remove extra spaces): {} -> {}{tpl_tag}",
+                        rule.column, prev_collapse_opt, rule.collapse_whitespace
+                    ));
                     dirty = true;
                 }
 
                 ui.add_space(6.0);
+                let prev_fill_opt = rule.fill_blanks;
                 if ui.checkbox(&mut rule.fill_blanks, "Fill blank / empty rows with default value").changed() {
+                    audit_msgs.push(format!(
+                        "Column '{}': fill_blanks: {} -> {} (default_value='{}'){tpl_tag}",
+                        rule.column,
+                        prev_fill_opt,
+                        rule.fill_blanks,
+                        if rule.default_value.is_empty() { "(empty)" } else { &rule.default_value }
+                    ));
                     dirty = true;
                 }
                 if rule.fill_blanks || rule.on_failure == OnCastFailure::DefaultValue {
@@ -2291,7 +2469,8 @@ impl CleanQueryApp {
                         DataType::Boolean => "Boolean token (e.g. true or false)",
                         DataType::String => "Text string (e.g. N/A or Unknown)",
                     };
-                    let validation = validate_and_normalize_default(&rule.default_value, rule);
+                    let mut def_changed = false;
+                    let prev_def = rule.default_value.clone();
                     egui::Frame::none()
                         .fill(EMERALD_SOFT)
                         .stroke(Stroke::new(1.0, EMERALD_LIGHT_BORDER))
@@ -2301,22 +2480,40 @@ impl CleanQueryApp {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Default Value:").strong());
                                 if ui.add(egui::TextEdit::singleline(&mut rule.default_value).desired_width(220.0)).changed() {
+                                    def_changed = rule.default_value != prev_def;
                                     dirty = true;
                                 }
                                 ui.colored_label(SLATE_MUTED, format!("({hint})"));
                             });
-                            match validation {
+                            match validate_and_normalize_default(&rule.default_value, rule) {
                                 Ok(norm) => {
                                     ui.colored_label(EMERALD_DARK, format!("✓ Valid: applies as '{norm}'"));
+                                    if def_changed {
+                                        let old_lbl = if prev_def.is_empty() { "(empty)" } else { &prev_def };
+                                        let new_lbl = if rule.default_value.is_empty() { "(empty)" } else { &rule.default_value };
+                                        audit_msgs.push(format!(
+                                            "Column '{}': default_value: \"{}\" -> \"{}\" (valid, applies as '{}'){tpl_tag}",
+                                            rule.column, old_lbl, new_lbl, norm
+                                        ));
+                                    }
                                 }
                                 Err(err) => {
                                     ui.colored_label(RED_TEXT, format!("✗ Invalid: {err}"));
+                                    if def_changed {
+                                        let old_lbl = if prev_def.is_empty() { "(empty)" } else { &prev_def };
+                                        let new_lbl = if rule.default_value.is_empty() { "(empty)" } else { &rule.default_value };
+                                        audit_msgs.push(format!(
+                                            "Column '{}': default_value: \"{}\" -> \"{}\" (invalid: {}){tpl_tag}",
+                                            rule.column, old_lbl, new_lbl, err
+                                        ));
+                                    }
                                 }
                             }
                         });
                 }
 
                 if rule.target_type == DataType::Date {
+                    let prev_fmt = rule.date_format.clone();
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label("Preferred Date Format:");
@@ -2341,6 +2538,12 @@ impl CleanQueryApp {
                             });
                         ui.colored_label(SLATE_MUTED, "(strictly date-only, no time component)");
                     });
+                    if rule.date_format != prev_fmt {
+                        audit_msgs.push(format!(
+                            "Column '{}': date_format: \"{}\" -> \"{}\"{tpl_tag}",
+                            rule.column, prev_fmt, rule.date_format
+                        ));
+                    }
                 }
 
                 if let Some(ds) = &self.dataset {
@@ -2363,6 +2566,10 @@ impl CleanQueryApp {
                 }
             }
         });
+
+        for msg in audit_msgs {
+            FormAudit::new(self.audit_sink.clone(), "SchemaCast").action(msg);
+        }
 
         if dirty {
             self.cast_dirty_since_apply = true;
@@ -2830,7 +3037,7 @@ impl CleanQueryApp {
                         .rounding(Rounding::same(6.0))
                         .inner_margin(egui::Margin::same(6.0))
                         .show(ui, |ui| {
-                            ui.image((tex.id(), Vec2::new(92.0, 92.0)));
+                            ui.image((tex.id(), Vec2::new(184.0, 184.0)));
                         });
                 }
                 ui.add_space(10.0);
@@ -2895,7 +3102,7 @@ impl CleanQueryApp {
                         .rounding(Rounding::same(6.0))
                         .inner_margin(egui::Margin::same(6.0))
                         .show(ui, |ui| {
-                            ui.image((tex.id(), Vec2::new(88.0, 88.0)));
+                            ui.image((tex.id(), Vec2::new(184.0, 184.0)));
                         });
                 }
                 ui.add_space(10.0);
@@ -3391,7 +3598,7 @@ impl eframe::App for CleanQueryApp {
                         inner_rect.min,
                         Pos2::new(inner_rect.max.x, (inner_rect.min.y + title_h).min(inner_rect.max.y)),
                     );
-                    let footer_h = if inner_rect.height() > 260.0 { 44.0 } else { 0.0 };
+                    let footer_h = if inner_rect.height() > 260.0 { 36.0 } else { 0.0 };
                     let body_rect = Rect::from_min_max(
                         Pos2::new(inner_rect.min.x + 2.0, title_rect.max.y),
                         Pos2::new(inner_rect.max.x - 2.0, (inner_rect.max.y - 2.0 - footer_h).max(title_rect.max.y)),
@@ -3487,17 +3694,8 @@ impl eframe::App for CleanQueryApp {
                                         .size((self.config.ui_font_size - 2.0).max(11.0)),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if let Some(tex) = &self.branding.logo_square {
-                                        egui::Frame::none()
-                                            .fill(Color32::WHITE)
-                                            .stroke(Stroke::new(1.0, EMERALD_PRIMARY))
-                                            .rounding(Rounding::same(3.0))
-                                            .inner_margin(egui::Margin::same(2.0))
-                                            .show(ui, |ui| {
-                                                ui.image((tex.id(), Vec2::new(34.0, 34.0)));
-                                            });
-                                    }
-                                    ui.add_space(6.0);
+                                    // Reserve space on the bottom-right for the large square CleanQuery branding badge.
+                                    ui.add_space(142.0);
                                     ui.hyperlink_to(
                                         RichText::new("LinkedIn").color(EMERALD_PRIMARY).size((self.config.ui_font_size - 2.0).max(11.0)),
                                         "https://www.linkedin.com/company/cleanquery/",
@@ -3510,6 +3708,32 @@ impl eframe::App for CleanQueryApp {
                                 });
                             });
                         });
+                    }
+
+                    // Prominent large square CleanQuery branding anchored at the bottom-right corner of every MDI form
+                    if inner_rect.width() > 300.0 && inner_rect.height() > 260.0 {
+                        if let Some(tex) = &self.branding.logo_square {
+                            let badge_rect = Rect::from_min_max(
+                                Pos2::new(inner_rect.max.x - 140.0, inner_rect.max.y - 140.0),
+                                Pos2::new(inner_rect.max.x - 10.0, inner_rect.max.y - 10.0),
+                            );
+                            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(badge_rect), |ui| {
+                                egui::Frame::none()
+                                    .fill(Color32::WHITE)
+                                    .stroke(Stroke::new(2.0, EMERALD_PRIMARY))
+                                    .rounding(Rounding::same(8.0))
+                                    .shadow(egui::epaint::Shadow {
+                                        offset: Vec2::new(0.0, 2.0),
+                                        blur: 8.0,
+                                        spread: 0.0,
+                                        color: Color32::from_rgba_unmultiplied(15, 23, 42, 48),
+                                    })
+                                    .inner_margin(egui::Margin::same(5.0))
+                                    .show(ui, |ui| {
+                                        ui.image((tex.id(), Vec2::new(120.0, 120.0)));
+                                    });
+                            });
+                        }
                     }
 
                     if close_clicked {
@@ -3535,17 +3759,17 @@ impl eframe::App for CleanQueryApp {
                                 });
                         });
                     if let Some(tex) = &self.branding.logo_square {
-                        let badge_pos = egui::pos2(mdi_rect.max.x - 76.0, mdi_rect.max.y - 76.0);
+                        let badge_pos = egui::pos2(mdi_rect.max.x - 152.0, mdi_rect.max.y - 152.0);
                         egui::Area::new(egui::Id::new("mdi_corner_logo"))
                             .fixed_pos(badge_pos)
                             .show(ctx, |ui| {
                                 egui::Frame::none()
                                     .fill(Color32::WHITE)
                                     .stroke(Stroke::new(2.0, EMERALD_PRIMARY))
-                                    .rounding(Rounding::same(6.0))
-                                    .inner_margin(egui::Margin::same(4.0))
+                                    .rounding(Rounding::same(8.0))
+                                    .inner_margin(egui::Margin::same(6.0))
                                     .show(ui, |ui| {
-                                        ui.image((tex.id(), Vec2::new(52.0, 52.0)));
+                                        ui.image((tex.id(), Vec2::new(128.0, 128.0)));
                                     });
                             });
                     }

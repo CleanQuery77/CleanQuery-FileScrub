@@ -261,7 +261,7 @@ export const AboutAppForm: React.FC = () => (
     </div>
 
     <div className="flex flex-wrap items-center gap-5">
-      <div className="w-24 h-24 rounded-md bg-white border-2 border-[#047857] p-2 shrink-0 flex items-center justify-center shadow-sm">
+      <div className="w-48 h-48 rounded-lg bg-white border-2 border-[#047857] p-2 shrink-0 flex items-center justify-center shadow-md">
         <img src={LOGO_VERTICAL_URL} alt="CleanQuery Logo" className="w-full h-full object-contain" />
       </div>
       <div className="space-y-1.5 min-w-0 flex-1">
@@ -340,7 +340,7 @@ export const AboutUsForm: React.FC = () => (
 
     <div className="flex flex-wrap items-center justify-between gap-5">
       <div className="flex flex-wrap items-center gap-5 min-w-0">
-        <div className="w-24 h-24 rounded-md bg-white border-2 border-[#047857] p-2 shrink-0 flex items-center justify-center shadow-sm">
+        <div className="w-48 h-48 rounded-lg bg-white border-2 border-[#047857] p-2 shrink-0 flex items-center justify-center shadow-md">
           <img src={LOGO_SQUARE_URL} alt="CleanQuery Logo" className="w-full h-full object-contain" />
         </div>
         <div className="space-y-1 min-w-0">

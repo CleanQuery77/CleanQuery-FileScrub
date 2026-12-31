@@ -81,15 +81,15 @@ export const MdiWindow: React.FC<MdiWindowProps> = ({
       </div>
 
       {/* Maximized Scrollable Form Body (scaled via CSS vars from Engine Config) */}
-      <div className="flex-1 overflow-auto p-6 bg-white mdi-form-body">{children}</div>
+      <div className="flex-1 overflow-auto p-6 pb-32 bg-white mdi-form-body">{children}</div>
 
-      {/* Consistent Form Branding Footer with Bottom-Right Square Logo */}
-      <div className="h-12 px-4 bg-[#f8fafc] border-t border-emerald-200/80 flex items-center justify-between gap-3 shrink-0 overflow-hidden">
+      {/* Consistent Form Branding Footer */}
+      <div className="h-9 px-4 pr-36 bg-[#f8fafc] border-t border-emerald-200/80 flex items-center justify-between gap-3 shrink-0 overflow-hidden">
         <div className="flex items-center gap-2 min-w-0">
           <img
             src="/assets/aistudio/02_CleanQuery_LinkedIn_Profile_Logo_Square_300x300_bf7f0cbb.png"
             alt="CleanQuery"
-            className="w-6 h-6 object-contain rounded-sm bg-white border border-slate-200 shrink-0"
+            className="w-5 h-5 object-contain rounded-sm bg-white border border-slate-200 shrink-0"
           />
           <span className="text-[11.5px] font-semibold text-[#065f46] truncate">
             CleanQuery-FileScrub
@@ -99,23 +99,23 @@ export const MdiWindow: React.FC<MdiWindowProps> = ({
             Clean Data. Clear Answers.
           </span>
         </div>
-        <div className="flex items-center gap-3 shrink-0">
-          <a
-            href="https://www.linkedin.com/company/cleanquery/"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-[11px] font-medium text-[#047857] hover:underline whitespace-nowrap"
-          >
-            LinkedIn
-          </a>
-          <div className="w-9 h-9 rounded bg-white border border-[#047857]/60 p-0.5 shrink-0 flex items-center justify-center shadow-xs">
-            <img
-              src="/assets/aistudio/01_CleanQuery_Square_Vertical_Logo_300x300_f28bec0c.png"
-              alt="CleanQuery Square Branding"
-              className="w-full h-full object-contain"
-            />
-          </div>
-        </div>
+        <a
+          href="https://www.linkedin.com/company/cleanquery/"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-[11px] font-medium text-[#047857] hover:underline whitespace-nowrap shrink-0"
+        >
+          LinkedIn
+        </a>
+      </div>
+
+      {/* Prominent Bottom-Right Square Logo Badge (all forms) */}
+      <div className="pointer-events-none select-none absolute bottom-2 right-3 z-30 w-[124px] h-[124px] rounded-lg bg-white border-2 border-[#047857] p-1.5 shadow-xl flex items-center justify-center">
+        <img
+          src="/assets/aistudio/01_CleanQuery_Square_Vertical_Logo_300x300_f28bec0c.png"
+          alt="CleanQuery Square Branding"
+          className="w-full h-full object-contain"
+        />
       </div>
     </section>
   );
