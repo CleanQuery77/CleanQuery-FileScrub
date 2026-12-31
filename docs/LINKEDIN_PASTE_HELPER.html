@@ -93,7 +93,7 @@
   <div class="toolbar">
     <div>
       <strong>LinkedIn Company Page Paste Helper</strong>
-      <p>1) Click Copy Article Text &nbsp;·&nbsp; 2) Paste into LinkedIn "Write article" &nbsp;·&nbsp; 3) Drag the 4 JPGs from <code>docs/images/</code> into each green box spot.</p>
+      <p>1) Click Copy Article Text &nbsp;·&nbsp; 2) Paste into LinkedIn "Write article" &nbsp;·&nbsp; 3) Drag each JPG from <code>docs/images/</code> (or right-click Save As) into each green box spot.</p>
     </div>
     <button class="btn" id="copyBtn" onclick="copyForLinkedIn()">Copy Formatted Article Text</button>
   </div>
@@ -137,29 +137,11 @@
       <li><strong>Hash-Chain Hound (<code>cleanquery-audit</code>)</strong> — Tamper-Evident Audit Sentinel: logs <strong>every action — good, bad, and ugly</strong> (file opens, integrity errors, column-level renames/defaults/trims, rule hits, grouped rejection reasons, template decisions) into a <strong>SHA-256 hash-chained NDJSON audit log</strong>.</li>
     </ul>
 
-    <h3>Comic Storyboard: Before vs. After</h3>
-    <pre>+------------------------------------------+      +------------------------------------------+
-|          BEFORE (The Chaos Loop)         |      |        AFTER (CleanQuery-FileScrub)      |
-+------------------------------------------+      +------------------------------------------+
-|  [Partner sends dirty_orders.xlsx]       |      |  [Partner sends dirty_orders.xlsx]       |
-|                 |                        |      |                 |                        |
-|                 v                        |      |                 v                        |
-|     Open in Excel -&gt; Computer freezes    |      |   Inspector Gate checks file health      |
-|                 |                        |      |   &amp; locks Template Mode                  |
-|                 v                        |      |                 |                        |
-|    Find/Replace -&gt; Silent corruption!    |      |                 v                        |
-|    (Dates swapped, zeros vanished)       |      |  CleanQuery-FileScrub profiles &amp; cleans  |
-|                 |                        |      |   PK/dedup, validation &amp; type casting    |
-|                 v                        |      |                 |                        |
-|     Upload to random "free online tool"  |      |        +--------+--------+               |
-|     (Security team fainted!)             |      |        v                 v               |
-|                 |                        |      |  [Clean Output]   [Quarantine CSV]       |
-|                 v                        |      |  (verified types) (grouped reasons)      |
-|   "Who edited row 4,912?" -&gt; *Crickets*  |      |                 |                        |
-+------------------------------------------+      |                 v                        |
-                                                  |  Hash-Chain Hound seals SHA-256 Audit    |
-                                                  |  (100% local, reproducible, verifiable)  |
-                                                  +------------------------------------------+</pre>
+    <h3>Workflow Comparison: Before vs. After</h3>
+    <div class="image-slot" data-linkedin-marker="[INSERT IMAGE HERE: docs/images/diagram_before_after.jpg]">
+      <div class="image-slot-label">Drag &amp; drop into LinkedIn here: <code>docs/images/diagram_before_after.jpg</code></div>
+      <img src="./images/diagram_before_after.jpg" alt="CleanQuery-FileScrub Before vs. After workflow comparison diagram" />
+    </div>
 
     <h2>What CleanQuery-FileScrub Actually Does</h2>
     <p>CleanQuery-FileScrub is a <strong>local-first desktop &amp; browser workbench</strong> organized as a clean, guided MDI workflow:</p>
@@ -207,133 +189,36 @@
     <h2>Architecture Deep Dive (Diagrams!)</h2>
 
     <h3>Diagram 1: Single-Pass Pipeline Architecture</h3>
-    <pre>[Data Sources: CSV · XLSX · Parquet · Avro · ORC · Arrow · JSON · XML · SQLite]
-                                   |
-                                   v
-            [Shield Gate: Engine Config &amp; Template Policy Check]
-                                   |
-                                   v
-          [Health Check: Integrity · Encoding · Compression Sniffing]
-                     |                               |
-                   VALID                    CORRUPT / TRUNCATED
-                     v                               v
-     [Single-Pass Rust Engine]             [Immediate Error Audit]
-     Column Profile · PK &amp; Dedup           Exact File Name &amp; Path
-     Validation Rules · Casting            Zero Silent Failures
-           |               |                         |
-       PASS ROWS      REJECT ROWS                    |
-           v               v                         |
-    [Clean Output]  [Quarantine CSV]                 |
-    + SHA-256       Grouped by Reason                |
-      Manifest      [E-REJ-GRP]                      |
-           |               |                         |
-           +---------------+-------------------------+
-                           v
-           [Tamper-Evident NDJSON Audit Hash Chain]</pre>
+    <div class="image-slot" data-linkedin-marker="[INSERT IMAGE HERE: docs/images/diagram_pipeline.jpg]">
+      <div class="image-slot-label">Drag &amp; drop into LinkedIn here: <code>docs/images/diagram_pipeline.jpg</code></div>
+      <img src="./images/diagram_pipeline.jpg" alt="Single-Pass Pipeline Architecture diagram" />
+    </div>
 
     <h3>Diagram 2: The 8-Crate Pure-Rust Workspace</h3>
-    <pre>+-----------------------------------------------------------------------+
-|                         cleanquery-filescrub                          |
-|                         (Rust Cargo Workspace)                        |
-+-----------------------------------------------------------------------+
-|   UI &amp; CLI Entrypoints                                                |
-|   +-------------------------------+ +-------------------------------+ |
-|   |      cleanquery-desktop       | |        cleanquery-cli         | |
-|   |   eframe 0.29 / egui 0.29     | |            clap 4             | |
-|   |   rfd 0.15 / image 0.25       | |  headless CI/CD &amp; audit-verify| |
-|   +---------------+---------------+ +---------------+---------------+ |
-|                   |                                 |                 |
-|                   +----------------+----------------+                 |
-|                                    v                                  |
-|   Orchestration                                                       |
-|   +-----------------------------------------------------------------+ |
-|   |                        cleanquery-engine                        | |
-|   |     single-pass pipeline, spill-aware streaming, manifests      | |
-|   +--------+-----------------------+-----------------------+--------+ |
-|            |                       |                       |          |
-|            v                       v                       v          |
-|   +----------------+      +-----------------+      +----------------+ |
-|   | cleanquery-    |      | cleanquery-     |      | cleanquery-    | |
-|   | formats        |      | rules           |      | audit          | |
-|   | parquet/arrow  |      | regex 1, PKs,   |      | sha2 0.10      | |
-|   | avro, orc-rust |      | dedup, casting, |      | chrono 0.4     | |
-|   | calamine, csv  |      | validation      |      | NDJSON chain   | |
-|   | xlsxwriter,    |      +-----------------+      +----------------+ |
-|   | rusqlite, xml, |                                                  |
-|   | flate2/zstd/bz |                                                  |
-|   +--------+-------+                                                  |
-|            |                                                          |
-|            +-----------------------+-----------------------+          |
-|                                    v                                  |
-|   Foundations                                                         |
-|   +-------------------------------+ +-------------------------------+ |
-|   |       cleanquery-config       | |        cleanquery-core        | |
-|   |  toml 0.8, Engine Config &amp;    | |  shared types, thiserror 1,   | |
-|   |  rule template persistence    | |  serde/serde_json, uuid 1     | |
-|   +-------------------------------+ +-------------------------------+ |
-+-----------------------------------------------------------------------+</pre>
+    <p>Every responsibility lives in its own focused crate — clean boundaries, zero spaghetti, easy to test and maintain:</p>
+    <div class="image-slot" data-linkedin-marker="[INSERT IMAGE HERE: docs/images/diagram_rust_crates.jpg]">
+      <div class="image-slot-label">Drag &amp; drop into LinkedIn here: <code>docs/images/diagram_rust_crates.jpg</code></div>
+      <img src="./images/diagram_rust_crates.jpg" alt="CleanQuery-FileScrub 8-Crate Rust Workspace diagram" />
+    </div>
 
     <h3>Diagram 3: The Tamper-Evident SHA-256 Audit Hash Chain</h3>
-    <pre>+--------------------------+      +--------------------------+      +--------------------------+
-| Entry #1 (App Load)      |      | Entry #2 (Template Pick) |      | Entry #3 (Reject Group)  |
-| prev: 00000000...GENESIS |      | prev: 9f8a1c3b...        |      | prev: 4d2e77a1...        |
-| file: orders.xlsx        | ---&gt; | msg: Existing Template   | ---&gt; | code: [E-REJ-GRP]        |
-| event: SESSION_START     |      |      C:\tpl\orders.json  |      | msg: NOT_NULL x14 rows   |
-| hash: 9f8a1c3b...        |      | hash: 4d2e77a1...        |      | hash: b7c029fe...        |
-+--------------------------+      +--------------------------+      +--------------------------+
-                                              ^
-                 Tamper with Entry #2? -------+---&gt; Hash mismatch detected immediately!</pre>
+    <p>Every user action and engine event links cryptographically to the previous line. Change <em>even one character</em> in an old log line and <code>audit-verify</code> immediately catches it:</p>
+    <div class="image-slot" data-linkedin-marker="[INSERT IMAGE HERE: docs/images/diagram_audit_chain.jpg]">
+      <div class="image-slot-label">Drag &amp; drop into LinkedIn here: <code>docs/images/diagram_audit_chain.jpg</code></div>
+      <img src="./images/diagram_audit_chain.jpg" alt="Tamper-Evident SHA-256 Audit Hash Chain diagram" />
+    </div>
 
     <h3>Diagram 4: Primary Key, Deduplication &amp; Validation Flow</h3>
-    <pre>                     [Incoming Row]
-                           |
-                           v
-               +-----------------------+
-               | 02. Validation Rules  |  (NOT NULL, REGEX, MIN/MAX, etc.)
-               +-----------+-----------+
-                           |
-            +--------------+--------------+
-            | FAIL                        | PASS
-            v                             v
-  [Quarantine CSV]            +-----------------------+
-  + Grouped Reason            |  Composite PK Check   |
-  [E-REJ-GRP] logged          +-----------+-----------+
-                                          |
-                           +--------------+--------------+
-                           | DUPLICATE                   | UNIQUE
-                           v                             v
-               [Apply Dedup Policy]            [Keep Clean Row]
-               (Keep First / Last /                      |
-                Quarantine All Dupes)                    v
-                           |                   +-------------------+
-                           +-----------------&gt; |   Clean Output    |
-                                               |  + Manifest Hash  |
-                                               +-------------------+</pre>
+    <div class="image-slot" data-linkedin-marker="[INSERT IMAGE HERE: docs/images/diagram_pk_validation.jpg]">
+      <div class="image-slot-label">Drag &amp; drop into LinkedIn here: <code>docs/images/diagram_pk_validation.jpg</code></div>
+      <img src="./images/diagram_pk_validation.jpg" alt="Primary Key, Deduplication and Validation Flow diagram" />
+    </div>
 
     <h3>Diagram 5: Multi-Format Serial &amp; Epoch Date Decoder Flow</h3>
-    <pre>  [Excel Serial]    [Parquet Date/TS]    [Avro TimeMillis]    [SQLite Julian / Unix / YYYYMMDD]
-   45292 / .5        days / ms / us       45000ms / us         2460310.5 / 1704067200 / 20261231
-        |                   |                   |                              |
-        +-------------------+-------------------+------------------------------+
-                                                |
-                                                v
-                       +-------------------------------------------------+
-                       |  Multi-Format Decoder (cleanquery-formats/rules)|
-                       |  - Epoch Toggle: Excel 1900 (Lotus fix) / 1904  |
-                       |  - Exact i64 div_euclid/rem_euclid Unix ns-&gt;s   |
-                       |  - Julian Day &amp; YYYYMMDD integer detection      |
-                       +------------------------+------------------------+
-                                                |
-                                                v
-                       +-------------------------------------------------+
-                       |  User Output Pattern (Date &amp; Timestamp Columns) |
-                       |  - 15+ Presets OR Custom Tokens:                |
-                       |    YYYY  YY  MMMM  MMM  MM  M  DD  D            |
-                       |  - Saved in Rule Template + Audited in SHA-256  |
-                       +------------------------+------------------------+
-                                                |
-                                                v
-                          "2024-01-01"  |  "15 Jan 26"  |  "Dec 31, 2026"</pre>
+    <div class="image-slot" data-linkedin-marker="[INSERT IMAGE HERE: docs/images/diagram_date_decoder.jpg]">
+      <div class="image-slot-label">Drag &amp; drop into LinkedIn here: <code>docs/images/diagram_date_decoder.jpg</code></div>
+      <img src="./images/diagram_date_decoder.jpg" alt="Multi-Format Serial and Epoch Date Decoder Flow diagram" />
+    </div>
 
     <h2>Tech Stack (Zero Hand-Waving, 100% Real Crates)</h2>
     <ul>
@@ -371,6 +256,13 @@
     <h2>Download, Installers &amp; GitHub Repo</h2>
     <ul>
       <li><strong>GitHub Repository</strong> <em>(replace placeholder with your organization's live repo URL after publishing)</em>: <code>https://github.com/&lt;your-org&gt;/cleanquery-filescrub</code></li>
+      <li><strong>Windows &amp; macOS Installer Pipeline</strong>:</li>
+    </ul>
+    <div class="image-slot" data-linkedin-marker="[INSERT IMAGE HERE: docs/images/diagram_release_pipeline.jpg]">
+      <div class="image-slot-label">Drag &amp; drop into LinkedIn here: <code>docs/images/diagram_release_pipeline.jpg</code></div>
+      <img src="./images/diagram_release_pipeline.jpg" alt="Cross-Platform Installer Release Pipeline diagram" />
+    </div>
+    <ul>
       <li><strong>Included Installation Package (<code>installers/</code> folder)</strong>:
         <ul>
           <li><code>installers/CleanQuery-FileScrub_Installation_Guide.pdf</code> — printable PDF guide for Windows, macOS, Local Web App, Source Builds, First-Run Audit Verification, and Troubleshooting.</li>

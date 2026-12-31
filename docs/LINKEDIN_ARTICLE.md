@@ -37,32 +37,9 @@ Instead of writing another throwaway 400-line Python script (that only works on 
 | **Inspector Gate** (`cleanquery-rules` + `cleanquery-config`) | Pre-Flight Validation & Policy Guard | Checks file integrity, locks reusable **Rule Templates**, enforces `NOT NULL`, `REGEX`, `MIN/MAX`, composite Primary Keys, and deduplication policies *before* a single dirty row escapes |
 | **Hash-Chain Hound** (`cleanquery-audit`) | Tamper-Evident Audit Sentinel | Logs **every action — good, bad, and ugly** (file opens, integrity errors, column-level renames/defaults/trims, rule hits, grouped rejection reasons, template decisions) into a **SHA-256 hash-chained NDJSON audit log** |
 
-### Comic Storyboard: Before vs. After
+### Workflow Comparison: Before vs. After
 
-```text
-+------------------------------------------+      +------------------------------------------+
-|          BEFORE (The Chaos Loop)         |      |        AFTER (CleanQuery-FileScrub)      |
-+------------------------------------------+      +------------------------------------------+
-|  [Partner sends dirty_orders.xlsx]       |      |  [Partner sends dirty_orders.xlsx]       |
-|                 |                        |      |                 |                        |
-|                 v                        |      |                 v                        |
-|     Open in Excel -> Computer freezes    |      |   Inspector Gate checks file health      |
-|                 |                        |      |   & locks Template Mode                  |
-|                 v                        |      |                 |                        |
-|    Find/Replace -> Silent corruption!    |      |                 v                        |
-|    (Dates swapped, zeros vanished)       |      |  CleanQuery-FileScrub profiles & cleans  |
-|                 |                        |      |   PK/dedup, validation & type casting    |
-|                 v                        |      |                 |                        |
-|     Upload to random "free online tool"  |      |        +--------+--------+               |
-|     (Security team fainted!)             |      |        v                 v               |
-|                 |                        |      |  [Clean Output]   [Quarantine CSV]       |
-|                 v                        |      |  (verified types) (grouped reasons)      |
-|   "Who edited row 4,912?" -> *Crickets*  |      |                 |                        |
-+------------------------------------------+      |                 v                        |
-                                                  |  Hash-Chain Hound seals SHA-256 Audit    |
-                                                  |  (100% local, reproducible, verifiable)  |
-                                                  +------------------------------------------+
-```
+![CleanQuery-FileScrub Before vs. After Workflow: replacing manual Excel chaos with Inspector Gate, Single-Pass Rust Engine, Clean Output, Quarantine CSV, and SHA-256 Audit](./images/diagram_before_after.jpg)
 
 ---
 
@@ -116,137 +93,27 @@ In **Schema & Type Casting** (for both **Date** and **Timestamp** columns, acros
 
 ### Diagram 1: Single-Pass Pipeline Architecture
 
-```mermaid
-flowchart LR
-    A["Data Sources<br/>CSV · XLSX · Parquet<br/>Avro · ORC · Arrow<br/>JSON · XML · SQLite"] --> B["Shield Gate<br/>Engine Config &<br/>Template Policy Check"]
-    B --> C["Health Check<br/>Integrity · Encoding<br/>Compression Sniffing"]
-    C -->|Valid| D["Single-Pass Rust Engine<br/>Column Profile · PK & Dedup<br/>02. Validation Rules · Casting"]
-    C -->|Corrupt / Truncated| E["Immediate Error Audit<br/>Exact File Name & Path<br/>Zero Silent Failures"]
-    D -->|Pass Rows| F["Clean Output<br/>+ SHA-256 Manifest"]
-    D -->|Reject Rows| G["Quarantine CSV<br/>Grouped by Reason"]
-    D --> H["Tamper-Evident Audit Log<br/>NDJSON Hash Chain"]
-    E --> H
-```
+![Single-Pass Pipeline Architecture: Data Sources to Shield Gate, Health Check, Single-Pass Rust Engine, Clean Output, Quarantine CSV, and Tamper-Evident Audit Log](./images/diagram_pipeline.jpg)
 
 ### Diagram 2: The 8-Crate Pure-Rust Workspace
 
 Every responsibility lives in its own focused crate — clean boundaries, zero spaghetti, easy to test and maintain:
 
-```text
-+-----------------------------------------------------------------------+
-|                         cleanquery-filescrub                          |
-|                         (Rust Cargo Workspace)                        |
-+-----------------------------------------------------------------------+
-|   UI & CLI Entrypoints                                                |
-|   +-------------------------------+ +-------------------------------+ |
-|   |      cleanquery-desktop       | |        cleanquery-cli         | |
-|   |   eframe 0.29 / egui 0.29     | |            clap 4             | |
-|   |   rfd 0.15 / image 0.25       | |  headless CI/CD & audit-verify| |
-|   +---------------+---------------+ +---------------+---------------+ |
-|                   |                                 |                 |
-|                   +----------------+----------------+                 |
-|                                    v                                  |
-|   Orchestration                                                       |
-|   +-----------------------------------------------------------------+ |
-|   |                        cleanquery-engine                        | |
-|   |     single-pass pipeline, spill-aware streaming, manifests      | |
-|   +--------+-----------------------+-----------------------+--------+ |
-|            |                       |                       |          |
-|            v                       v                       v          |
-|   +----------------+      +-----------------+      +----------------+ |
-|   | cleanquery-    |      | cleanquery-     |      | cleanquery-    | |
-|   | formats        |      | rules           |      | audit          | |
-|   | parquet/arrow  |      | regex 1, PKs,   |      | sha2 0.10      | |
-|   | avro, orc-rust |      | dedup, casting, |      | chrono 0.4     | |
-|   | calamine, csv  |      | validation      |      | NDJSON chain   | |
-|   | xlsxwriter,    |      +-----------------+      +----------------+ |
-|   | rusqlite, xml, |                                                  |
-|   | flate2/zstd/bz |                                                  |
-|   +--------+-------+                                                  |
-|            |                                                          |
-|            +-----------------------+-----------------------+          |
-|                                    v                                  |
-|   Foundations                                                         |
-|   +-------------------------------+ +-------------------------------+ |
-|   |       cleanquery-config       | |        cleanquery-core        | |
-|   |  toml 0.8, Engine Config &    | |  shared types, thiserror 1,   | |
-|   |  rule template persistence    | |  serde/serde_json, uuid 1     | |
-|   +-------------------------------+ +-------------------------------+ |
-+-----------------------------------------------------------------------+
-```
+![CleanQuery-FileScrub 8-Crate Rust Workspace layered across UI/CLI, Orchestration, Domain Engines, and Foundations](./images/diagram_rust_crates.jpg)
 
 ### Diagram 3: The Tamper-Evident SHA-256 Audit Hash Chain
 
-Every user action and engine event links cryptographically to the previous line. Change *even one character* in an old log line and `audit-verify` immediately catches it!
+Every user action and engine event links cryptographically to the previous line. Change *even one character* in an old log line and `audit-verify` immediately catches it:
 
-```text
-+--------------------------+      +--------------------------+      +--------------------------+
-| Entry #1 (App Load)      |      | Entry #2 (Template Pick) |      | Entry #3 (Reject Group)  |
-| prev: 00000000...GENESIS |      | prev: 9f8a1c3b...        |      | prev: 4d2e77a1...        |
-| file: orders.xlsx        | ---> | msg: Existing Template   | ---> | code: [E-REJ-GRP]        |
-| event: SESSION_START     |      |      C:\tpl\orders.json  |      | msg: NOT_NULL x14 rows   |
-| hash: 9f8a1c3b...        |      | hash: 4d2e77a1...        |      | hash: b7c029fe...        |
-+--------------------------+      +--------------------------+      +--------------------------+
-                                              ^
-                 Tamper with Entry #2? -------+---> Hash mismatch detected immediately!
-```
+![Tamper-Evident SHA-256 Audit Hash Chain showing Entry #1, #2, and #3 linked by cryptographic hashes](./images/diagram_audit_chain.jpg)
 
 ### Diagram 4: Primary Key, Deduplication & Validation Flow
 
-```text
-                     [Incoming Row]
-                           |
-                           v
-               +-----------------------+
-               | 02. Validation Rules  |  (NOT NULL, REGEX, MIN/MAX, etc.)
-               +-----------+-----------+
-                           |
-            +--------------+--------------+
-            | FAIL                        | PASS
-            v                             v
-  [Quarantine CSV]            +-----------------------+
-  + Grouped Reason            |  Composite PK Check   |
-  [E-REJ-GRP] logged          +-----------+-----------+
-                                          |
-                           +--------------+--------------+
-                           | DUPLICATE                   | UNIQUE
-                           v                             v
-               [Apply Dedup Policy]            [Keep Clean Row]
-               (Keep First / Last /                      |
-                Quarantine All Dupes)                    v
-                           |                   +-------------------+
-                           +-----------------> |   Clean Output    |
-                                               |  + Manifest Hash  |
-                                               +-------------------+
-```
+![Primary Key, Deduplication and Validation Flow routing incoming rows through Validation Rules, Composite PK Check, Dedup Policy, Clean Output, and Quarantine CSV](./images/diagram_pk_validation.jpg)
 
 ### Diagram 5: Multi-Format Serial & Epoch Date Decoder Flow
 
-```text
-  [Excel Serial]    [Parquet Date/TS]    [Avro TimeMillis]    [SQLite Julian / Unix / YYYYMMDD]
-   45292 / .5        days / ms / us       45000ms / us         2460310.5 / 1704067200 / 20261231
-        |                   |                   |                              |
-        +-------------------+-------------------+------------------------------+
-                                                |
-                                                v
-                       +-------------------------------------------------+
-                       |  Multi-Format Decoder (cleanquery-formats/rules)|
-                       |  - Epoch Toggle: Excel 1900 (Lotus fix) / 1904  |
-                       |  - Exact i64 div_euclid/rem_euclid Unix ns->s   |
-                       |  - Julian Day & YYYYMMDD integer detection      |
-                       +------------------------+------------------------+
-                                                |
-                                                v
-                       +-------------------------------------------------+
-                       |  User Output Pattern (Date & Timestamp Columns) |
-                       |  - 15+ Presets OR Custom Tokens:                |
-                       |    YYYY  YY  MMMM  MMM  MM  M  DD  D            |
-                       |  - Saved in Rule Template + Audited in SHA-256  |
-                       +------------------------+------------------------+
-                                                |
-                                                v
-                          "2024-01-01"  |  "15 Jan 26"  |  "Dec 31, 2026"
-```
+![Multi-Format Serial and Epoch Date Decoder Flow converting Excel, Parquet, Avro, and SQLite numeric dates into custom user output patterns](./images/diagram_date_decoder.jpg)
 
 ---
 
@@ -294,25 +161,8 @@ Why not just ship another Electron + Python wrapper? Because **Rust changes the 
 - **GitHub Repository** *(replace placeholder with your organization's live repo URL after publishing)*:  
   `https://github.com/<your-org>/cleanquery-filescrub`
 - **Windows & macOS Installer Pipeline**:
-  ```text
-  git tag v0.1.0 && git push origin v0.1.0
-                 |
-                 v
-     [.github/workflows/release.yml]
-       +----------+----------+
-       |                     |
-       v                     v
-  [Windows Runner]     [macOS Runners]
-  Packager.toml /      aarch64 (M1-M4) &
-  build_windows.ps1    x86_64 (Intel)
-       |                     |
-       v                     v
-  .exe / .msi          .app / .dmg
-       |                     |
-       +----------+----------+
-                  v
-          [GitHub Releases]
-  ```
+
+![Cross-Platform Installer Release Pipeline using GitHub Actions for Windows .exe/.msi and macOS .app/.dmg](./images/diagram_release_pipeline.jpg)
 - **Included Installation Package (`installers/` folder)**:
   - `installers/CleanQuery-FileScrub_Installation_Guide.pdf` — printable PDF guide for Windows, macOS, Local Web App, Source Builds, First-Run Audit Verification, and Troubleshooting.
   - `installers/INSTALLATION_GUIDE.md` — Markdown edition of the guide.
