@@ -61,7 +61,7 @@ import { StackAndRisksView } from './components/views/StackAndRisksView';
 const MDI_BG_URL = '/assets/aistudio/04_CleanQuery_LinkedIn_Article_Header_1920x1080_0d7908ed.png';
 
 const INITIAL_WINDOWS: Record<FormId, Omit<MdiWindowState, 'zIndex'>> = {
-  ingest: { id: 'ingest', title: 'Ingest & Queue', shortTitle: 'Ingest', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: true },
+  ingest: { id: 'ingest', title: 'Ingest & Queue', shortTitle: 'Ingest', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
   health: { id: 'health', title: 'File Health Check', shortTitle: 'Health', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
   summary: { id: 'summary', title: 'File Summary & Column Profile', shortTitle: 'Summary', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
   pk_checks: { id: 'pk_checks', title: 'Primary Key & Custom Checks', shortTitle: 'PK Checks', x: 0, y: 0, w: 960, h: 640, minimized: false, maximized: true, isOpen: false },
@@ -216,6 +216,31 @@ export default function App() {
         `Multiple files selected; single-file policy selected last file "${params.fileName}" and skipped: ${skipped.join(', ')}.`,
         'E-ING-010'
       );
+    }
+
+    const filePathLabel =
+      (params.blob as File & { webkitRelativePath?: string }).webkitRelativePath?.trim() ||
+      (params.sourceLabel === 'Generated Test Dataset' ? 'Generated in memory' : 'Browser selected file');
+    audit.setActiveFile(params.fileName, filePathLabel);
+
+    const maxAllowedBytes = config.maxFileSizeMb * 1024 * 1024;
+    if (params.blob.size > maxAllowedBytes) {
+      const msg = `File "${params.fileName}" (${formatBytes(params.blob.size)}) exceeds Max File Size Guard (${config.maxFileSizeMb.toLocaleString()} MB) set in Engine Config.`;
+      ingestAudit.error(msg, 'E-CFG-SIZE');
+      setProgress({
+        status: 'error',
+        fileName: params.fileName,
+        bytesRead: 0,
+        totalBytes: params.blob.size,
+        rowsParsed: 0,
+        percent: 0,
+        chunkSizeBytes: computeChunkSizeBytes(config),
+        effectiveYieldMs: config.yieldMs,
+        elapsedMs: 0,
+        errorMessage: msg,
+        skippedFiles: skipped,
+      });
+      return null;
     }
 
     ingestAudit.info(
@@ -562,6 +587,18 @@ export default function App() {
     );
   };
 
+  const handleSelectAnotherFileOnMismatch = () => {
+    const tplName = pendingMismatch?.template.name ?? 'template';
+    const fileName = pendingMismatch?.session.fileName ?? 'file';
+    audit.forForm('RuleTemplates').action(
+      `Column mismatch between "${tplName}" and "${fileName}": user chose to select another file without modifying the template.`
+    );
+    setPendingMismatch(null);
+    setProgress((prev) => ({ ...prev, status: 'idle', errorMessage: undefined }));
+    setTopView('workbench');
+    openForm('ingest');
+  };
+
   const handleAbortMismatchAndClose = () => {
     const tplName = pendingMismatch?.template.name ?? 'template';
     const fileName = pendingMismatch?.session.fileName ?? 'file';
@@ -571,6 +608,7 @@ export default function App() {
     );
     setPendingMismatch(null);
     setSession(null);
+    audit.setActiveFile(undefined, undefined);
     setProgress((prev) => ({ ...prev, status: 'cancelled' }));
     setAppClosed(true);
     try {
@@ -1135,7 +1173,8 @@ export default function App() {
               )}
 
               <p className="text-[12.5px] text-slate-600 leading-relaxed">
-                Choose <strong>Continue &amp; Overwrite Template</strong> to update{' '}
+                Choose <strong>Select Another File</strong> to pick a matching file without touching your template,{' '}
+                <strong>Continue &amp; Overwrite Template</strong> to update{' '}
                 <span className="font-medium text-slate-900">{pendingMismatch.template.name}</span> to v
                 {pendingMismatch.template.version + 1} with this file&rsquo;s columns, or{' '}
                 <strong>Abort &amp; Close App</strong> to stop and exit CleanQuery-FileScrub.
@@ -1144,10 +1183,10 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-slate-200">
                 <button
                   type="button"
-                  onClick={handleAbortMismatchAndClose}
-                  className="px-4 py-2 bg-red-700 hover:bg-red-800 text-white text-[12.5px] font-medium rounded-md transition-colors"
+                  onClick={handleSelectAnotherFileOnMismatch}
+                  className="px-4 py-2 bg-white hover:bg-emerald-50 text-[#047857] border-2 border-[#047857] text-[12.5px] font-semibold rounded-md transition-colors"
                 >
-                  Abort &amp; Close App
+                  Select Another File
                 </button>
                 <button
                   type="button"
@@ -1155,6 +1194,13 @@ export default function App() {
                   className="px-4 py-2 bg-[#047857] hover:bg-[#065f46] text-white text-[12.5px] font-medium rounded-md transition-colors"
                 >
                   Continue &amp; Overwrite Template
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAbortMismatchAndClose}
+                  className="px-4 py-2 bg-red-700 hover:bg-red-800 text-white text-[12.5px] font-medium rounded-md transition-colors"
+                >
+                  Abort &amp; Close App
                 </button>
               </div>
             </div>
@@ -1271,16 +1317,46 @@ export default function App() {
           </footer>
         </main>
       ) : (
-        <main className="flex-1 overflow-y-auto bg-slate-50">
-          {topView === 'architecture' && (
-            <ArchitectureView
-              onExportRustProject={() => void handleExportRustProject()}
-              exportingRust={exportingRust}
-              exportNote={rustExportNote}
-            />
-          )}
-          {topView === 'formats' && <FormatsView />}
-          {topView === 'stack' && <StackAndRisksView />}
+        <main className="flex-1 overflow-y-auto bg-slate-50 flex flex-col">
+          <div className="flex-1">
+            {topView === 'architecture' && (
+              <ArchitectureView
+                onExportRustProject={() => void handleExportRustProject()}
+                exportingRust={exportingRust}
+                exportNote={rustExportNote}
+              />
+            )}
+            {topView === 'formats' && <FormatsView />}
+            {topView === 'stack' && <StackAndRisksView />}
+          </div>
+          <footer className="h-9 px-4 bg-white border-t border-emerald-200 flex items-center justify-between gap-3 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <img
+                src="/assets/aistudio/02_CleanQuery_LinkedIn_Profile_Logo_Square_300x300_bf7f0cbb.png"
+                alt="CleanQuery"
+                className="w-5 h-5 object-contain rounded-sm bg-white border border-slate-200 shrink-0"
+              />
+              <span className="text-[11.5px] font-semibold text-[#065f46]">CleanQuery-FileScrub</span>
+              <span className="text-[11px] text-slate-400">·</span>
+              <span className="text-[11px] text-slate-500">Clean Data. Clear Answers.</span>
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              <img
+                src="/assets/aistudio/07_CleanQuery_Icon_Only_Wide_Banner_1584x396_698cae6f.png"
+                alt=""
+                aria-hidden="true"
+                className="hidden md:block h-5 w-auto object-contain rounded-[2px] opacity-85"
+              />
+              <a
+                href="https://www.linkedin.com/company/cleanquery/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[11px] font-medium text-[#047857] hover:underline whitespace-nowrap"
+              >
+                LinkedIn
+              </a>
+            </div>
+          </footer>
         </main>
       )}
     </div>

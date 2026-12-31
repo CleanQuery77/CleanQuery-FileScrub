@@ -33,6 +33,8 @@ class AuditEngine {
   private started = false;
   private maskPiiEnabled = true;
   private currentCorrelationId = '';
+  private activeFileName?: string;
+  private activeFilePath?: string;
 
   constructor() {
     this.hydratePreviousSession();
@@ -90,6 +92,11 @@ class AuditEngine {
     this.maskPiiEnabled = enabled;
   }
 
+  public setActiveFile(fileName?: string, filePath?: string): void {
+    this.activeFileName = fileName?.trim() || undefined;
+    this.activeFilePath = filePath?.trim() || undefined;
+  }
+
   public newCorrelationId(prefix = 'job'): string {
     this.currentCorrelationId = `${prefix}-${Math.random().toString(36).slice(2, 8)}`;
     return this.currentCorrelationId;
@@ -100,14 +107,16 @@ class AuditEngine {
     producer: string,
     actor: 'User' | 'System' | 'Engine',
     message: string,
-    opts?: { errorCode?: string; context?: string; correlationId?: string }
+    opts?: { errorCode?: string; context?: string; correlationId?: string; fileName?: string; filePath?: string }
   ): AuditEvent {
     const cleanMessage = this.maskPiiEnabled ? maskPii(message) : message;
     const cleanContext = opts?.context && this.maskPiiEnabled ? maskPii(opts.context) : opts?.context;
+    const fileName = opts?.fileName ?? this.activeFileName;
+    const filePath = opts?.filePath ?? this.activeFilePath;
     const timestamp = new Date().toISOString();
     const seq = ++this.seq;
     const correlationId = opts?.correlationId ?? this.currentCorrelationId;
-    const payload = `${seq}|${timestamp}|${severity}|${producer}|${actor}|${correlationId}|${cleanMessage}|${this.lastHash}`;
+    const payload = `${seq}|${timestamp}|${severity}|${producer}|${actor}|${correlationId}|${fileName ?? ''}|${filePath ?? ''}|${cleanMessage}|${this.lastHash}`;
     const hash = fnv1aHex(payload);
 
     const event: AuditEvent = {
@@ -118,6 +127,8 @@ class AuditEngine {
       actor,
       correlationId,
       errorCode: opts?.errorCode,
+      fileName,
+      filePath,
       message: cleanMessage,
       context: cleanContext,
       prevHash: this.lastHash,
@@ -173,7 +184,9 @@ class AuditEngine {
       .map((e) => {
         const code = e.errorCode ? ` [${e.errorCode}]` : '';
         const ctx = e.context ? ` (${e.context})` : '';
-        return `${e.timestamp} | ${e.severity.padEnd(8)} | ${e.actor.padEnd(6)} | ${e.producer.padEnd(18)} | ${e.correlationId}${code} | ${e.message}${ctx} | chain:${e.prevHash}->${e.hash}`;
+        const fileCol = e.fileName ? ` | file:${e.fileName}` : ' | file:-';
+        const pathCol = e.filePath ? ` | path:${e.filePath}` : ' | path:-';
+        return `${e.timestamp} | ${e.severity.padEnd(8)} | ${e.actor.padEnd(6)} | ${e.producer.padEnd(18)} | ${e.correlationId}${fileCol}${pathCol}${code} | ${e.message}${ctx} | chain:${e.prevHash}->${e.hash}`;
       })
       .join('\n');
   }

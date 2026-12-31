@@ -257,7 +257,7 @@ export const AboutAppForm: React.FC = () => (
       <img
         src={COVER_BANNER_URL}
         alt="CleanQuery — Clean Data. Clear Answers."
-        className="w-full h-32 sm:h-40 object-cover object-center"
+        className="w-full h-auto block"
       />
     </div>
 
@@ -324,15 +324,15 @@ export const AboutAppForm: React.FC = () => (
     </div>
 
     <div className="rounded-md overflow-hidden border border-slate-200 bg-white">
-      <img src={FOOTER_BANNER_URL} alt="CleanQuery Banner" className="w-full h-24 object-cover object-left" />
+      <img src={FOOTER_BANNER_URL} alt="CleanQuery Banner" className="w-full h-auto block" />
     </div>
   </div>
 );
 
 export const AboutUsForm: React.FC = () => (
   <div className="max-w-5xl space-y-6 text-slate-800">
-    <div className="rounded-md overflow-hidden border-2 border-[#10B981] shadow-sm bg-[#06241d]">
-      <img src={HERO_URL} alt="CleanQuery — Clean Data. Clear Answers." className="w-full h-48 sm:h-56 object-cover object-center" />
+    <div className="rounded-md overflow-hidden border-2 border-[#10B981] shadow-sm bg-[#06241d] flex items-center justify-center">
+      <img src={HERO_URL} alt="CleanQuery — Clean Data. Clear Answers." className="w-full h-auto max-h-[380px] object-contain block" />
     </div>
 
     <div className="flex flex-wrap items-center justify-between gap-5">
@@ -420,7 +420,7 @@ export const AboutUsForm: React.FC = () => (
     </div>
 
     <div className="rounded-md overflow-hidden border border-slate-200 bg-white">
-      <img src={FOOTER_BANNER_URL} alt="CleanQuery Footer Banner" className="w-full h-24 object-cover object-left" />
+      <img src={FOOTER_BANNER_URL} alt="CleanQuery Footer Banner" className="w-full h-auto block" />
     </div>
   </div>
 );
@@ -428,7 +428,7 @@ export const AboutUsForm: React.FC = () => (
 export const AboutArchitectureForm: React.FC = () => (
   <div className="max-w-6xl space-y-6 text-slate-800">
     <div className="rounded-md overflow-hidden border border-[#10B981]/60 bg-[#06241d]">
-      <img src={COVER_BANNER_URL} alt="CleanQuery Architecture" className="w-full h-20 object-cover object-center" />
+      <img src={COVER_BANNER_URL} alt="CleanQuery Architecture" className="w-full h-auto block" />
     </div>
 
     <div className="flex items-start gap-3">
@@ -600,7 +600,7 @@ export const AboutFileTypesForm: React.FC = () => {
   return (
     <div className="max-w-6xl space-y-4 text-slate-800">
       <div className="rounded-md overflow-hidden border border-[#10B981]/60 bg-[#06241d]">
-        <img src={COVER_BANNER_URL} alt="CleanQuery Supported Formats" className="w-full h-20 object-cover object-center" />
+        <img src={COVER_BANNER_URL} alt="CleanQuery Supported Formats" className="w-full h-auto block" />
       </div>
 
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -720,10 +720,16 @@ export const AboutHelpForm: React.FC = () => {
     return matchedRows.length > 0 ? { ...sec, rows: matchedRows } : null;
   }).filter((s): s is HelpScreenSection => s !== null);
 
+  const MENU_ORDER = ['File', 'Validation', 'Output', 'Governance', 'About'];
+  const groupedSections = MENU_ORDER.map((menuName) => ({
+    menu: menuName,
+    screens: filteredSections.filter((s) => s.menu === menuName),
+  })).filter((g) => g.screens.length > 0);
+
   return (
-    <div className="max-w-6xl space-y-5 text-slate-800">
+    <div className="max-w-6xl space-y-6 text-slate-800">
       <div className="rounded-md overflow-hidden border border-[#10B981]/60 bg-[#06241d]">
-        <img src={COVER_BANNER_URL} alt="CleanQuery Help Guide" className="w-full h-20 object-cover object-center" />
+        <img src={COVER_BANNER_URL} alt="CleanQuery Help Guide" className="w-full h-auto block" />
       </div>
 
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -734,7 +740,7 @@ export const AboutHelpForm: React.FC = () => {
           <div>
             <h3 className="text-[22px] font-bold text-[#047857] leading-tight">Screen Help Guide</h3>
             <p className="text-[13px] text-slate-600 mt-1">
-              One quick-reference table for every screen—explaining each menu item, option, and button in plain, everyday words.
+              Organized by parent menu—each bordered box groups the screens and tables that appear under that menu.
             </p>
           </div>
         </div>
@@ -744,45 +750,58 @@ export const AboutHelpForm: React.FC = () => {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search screen or option..."
+            placeholder="Search menu, screen or option..."
             className="w-full pl-8 pr-3 py-1.5 text-[12.5px] border border-slate-300 rounded-md bg-white"
           />
         </div>
       </div>
 
-      <div className="space-y-5">
-        {filteredSections.map((sec) => (
-          <div key={sec.screen} className="rounded-md border border-slate-200 bg-white overflow-hidden shadow-xs">
-            <div className="px-4 py-3 bg-emerald-50/80 border-b border-emerald-200 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h4 className="text-[15px] font-bold text-[#065f46]">{sec.screen}</h4>
-                <p className="text-[12px] text-slate-600 mt-0.5">{sec.intro}</p>
-              </div>
-              <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded bg-white border border-emerald-300 text-[#047857] whitespace-nowrap">
-                Menu: {sec.menu}
+      <div className="space-y-6">
+        {groupedSections.map((group) => (
+          <section
+            key={group.menu}
+            className="rounded-lg border-2 border-[#047857] bg-emerald-50/30 p-4 sm:p-5 space-y-4 shadow-sm"
+          >
+            <div className="flex items-center justify-between gap-3 border-b-2 border-[#10B981]/60 pb-2.5">
+              <h4 className="text-[18px] font-bold text-[#065f46] tracking-tight">
+                {group.menu} Menu
+              </h4>
+              <span className="text-[11.5px] font-semibold text-[#047857] bg-white border border-emerald-300 rounded px-2.5 py-0.5">
+                {group.screens.length} {group.screens.length === 1 ? 'screen' : 'screens'}
               </span>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-[12.5px]">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-700">
-                    <th className="py-2 pl-4 pr-3 font-semibold whitespace-nowrap w-56">Menu Item / Option</th>
-                    <th className="py-2 pr-3 font-semibold">What It Does (Simple Words)</th>
-                    <th className="py-2 pr-4 font-semibold w-72">Helpful Tip</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 align-top">
-                  {sec.rows.map((r) => (
-                    <tr key={r.item} className="hover:bg-emerald-50/25">
-                      <td className="py-2.5 pl-4 pr-3 font-semibold text-slate-900">{r.item}</td>
-                      <td className="py-2.5 pr-3 text-slate-700 leading-relaxed">{r.whatItDoes}</td>
-                      <td className="py-2.5 pr-4 text-[#065f46] text-[12px]">{r.tip}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+
+            <div className="space-y-4">
+              {group.screens.map((sec) => (
+                <div key={sec.screen} className="rounded-md border border-slate-300 bg-white overflow-hidden shadow-xs">
+                  <div className="px-4 py-2.5 bg-emerald-50/80 border-b border-emerald-200">
+                    <h5 className="text-[14.5px] font-bold text-[#065f46]">{sec.screen}</h5>
+                    <p className="text-[12px] text-slate-600 mt-0.5">{sec.intro}</p>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-[12.5px]">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-700">
+                          <th className="py-2 pl-4 pr-3 font-semibold whitespace-nowrap w-56">Menu Item / Option</th>
+                          <th className="py-2 pr-3 font-semibold">What It Does (Simple Words)</th>
+                          <th className="py-2 pr-4 font-semibold w-72">Helpful Tip</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 align-top">
+                        {sec.rows.map((r) => (
+                          <tr key={r.item} className="hover:bg-emerald-50/25">
+                            <td className="py-2.5 pl-4 pr-3 font-semibold text-slate-900">{r.item}</td>
+                            <td className="py-2.5 pr-3 text-slate-700 leading-relaxed">{r.whatItDoes}</td>
+                            <td className="py-2.5 pr-4 text-[#065f46] text-[12px]">{r.tip}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ))}
             </div>
-          </div>
+          </section>
         ))}
       </div>
     </div>

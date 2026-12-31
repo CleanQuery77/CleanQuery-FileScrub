@@ -374,7 +374,7 @@ impl CleanQueryApp {
             audit_sink,
             _lifecycle: lifecycle,
             branding,
-            active_form: Some(FormKind::Ingest),
+            active_form: None,
             templates,
             template_mode: TemplateMode::Unset,
             selected_template_idx: 0,
@@ -620,6 +620,8 @@ impl CleanQueryApp {
         rule_results: Vec<RuleCheckResult>,
     ) {
         let log = FormAudit::new(self.audit_sink.clone(), "IngestEngine");
+        self.audit_sink
+            .set_active_file(Some(ds.file_name.clone()), Some(path.display().to_string()));
         let default_casts = build_default_cast_rules(&ds);
 
         if self.template_mode == TemplateMode::Existing && !ds.headers.is_empty() {
@@ -748,6 +750,8 @@ impl CleanQueryApp {
 
     fn confirm_overwrite_template(&mut self) {
         let Some(mm) = self.pending_mismatch.take() else { return };
+        self.audit_sink
+            .set_active_file(Some(mm.dataset.file_name.clone()), Some(mm.path.display().to_string()));
         let default_casts = build_default_cast_rules(&mm.dataset);
         let mut next_pk = Vec::new();
         let mut next_dedup = DedupPolicy::None;
@@ -1209,13 +1213,13 @@ impl CleanQueryApp {
             )
         };
 
-        let mut action: Option<bool> = None;
+        let mut action: Option<u8> = None;
         egui::Window::new("Template Column Mismatch Detected")
             .collapsible(false)
             .resizable(false)
             .constrain_to(mdi_rect)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(620.0, 320.0))
+            .fixed_size(Vec2::new(680.0, 340.0))
             .show(ctx, |ui| {
                 ui.colored_label(
                     AMBER_TEXT,
@@ -1232,29 +1236,44 @@ impl CleanQueryApp {
                     ui.monospace(extra.join(", "));
                     ui.add_space(8.0);
                 }
-                ui.label("Choose Continue & Overwrite Template to update the template schema, or Abort & Close App to exit CleanQuery-FileScrub.");
+                ui.label("Choose Select Another File to pick a matching file without touching your template, Continue & Overwrite Template to update the template schema, or Abort & Close App to exit.");
                 ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if ui.add(danger_button("Abort & Close App", scale)).clicked() {
-                        action = Some(false);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(secondary_button("Select Another File", scale)).clicked() {
+                        action = Some(0);
                     }
                     if ui.add(primary_button("Continue & Overwrite Template", scale)).clicked() {
-                        action = Some(true);
+                        action = Some(1);
+                    }
+                    if ui.add(danger_button("Abort & Close App", scale)).clicked() {
+                        action = Some(2);
                     }
                 });
             });
 
         match action {
-            Some(true) => self.confirm_overwrite_template(),
-            Some(false) => {
+            Some(0) => {
+                FormAudit::new(self.audit_sink.clone(), "RuleTemplates").action(format!(
+                    "Deferred template mismatch on '{file_name}' to select another file; template '{tpl_name}' left unchanged."
+                ));
+                self.pending_mismatch = None;
+                self.audit_sink.set_active_file(None, None);
+                self.ingest_progress = 0.0;
+                self.ingest_progress_info = None;
+                self.ingest_status = format!("Select another file that matches template '{tpl_name}' v{tpl_ver}.");
+                self.active_form = Some(FormKind::Ingest);
+            }
+            Some(1) => self.confirm_overwrite_template(),
+            Some(2) => {
                 FormAudit::new(self.audit_sink.clone(), "AppLifecycle").warn(
                     ErrorCode::TemplateAbortShutdown,
                     "APP_SHUTDOWN: User aborted due to template column mismatch. Closing CleanQuery-FileScrub.",
                 );
                 self.pending_mismatch = None;
+                self.audit_sink.set_active_file(None, None);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            None => {}
+            _ => {}
         }
     }
 
@@ -2517,7 +2536,7 @@ impl CleanQueryApp {
             ui.selectable_value(&mut self.audit_filter, AuditFilter::Warn, "WARN");
             ui.selectable_value(&mut self.audit_filter, AuditFilter::Error, "ERROR");
             ui.selectable_value(&mut self.audit_filter, AuditFilter::Critical, "CRITICAL");
-            ui.add(egui::TextEdit::singleline(&mut self.audit_search).desired_width(220.0).hint_text("Search..."));
+            ui.add(egui::TextEdit::singleline(&mut self.audit_search).desired_width(250.0).hint_text("Search messages, files, paths..."));
             if ui.add(primary_button("Verify Chain", scale)).clicked() {
                 match verify_ndjson_chain(self.audit_sink.log_path()) {
                     Ok((cnt, true, _)) => self.audit_verify_msg = Some(format!("Verified {cnt} chained events (OK).")),
@@ -2534,10 +2553,12 @@ impl CleanQueryApp {
         let events = self.audit_sink.events();
         let q = self.audit_search.to_lowercase();
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new("audit_grid").striped(true).spacing([16.0, 7.0]).show(ui, |ui| {
+            egui::Grid::new("audit_grid").striped(true).spacing([14.0, 7.0]).show(ui, |ui| {
                 ui.label(RichText::new("When").strong().color(EMERALD_DARK));
                 ui.label(RichText::new("Level").strong().color(EMERALD_DARK));
                 ui.label(RichText::new("Producer").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("File Name").strong().color(EMERALD_DARK));
+                ui.label(RichText::new("File Path").strong().color(EMERALD_DARK));
                 ui.label(RichText::new("Message").strong().color(EMERALD_DARK));
                 ui.label(RichText::new("Hash").strong().color(EMERALD_DARK));
                 ui.end_row();
@@ -2552,7 +2573,14 @@ impl CleanQueryApp {
                         AuditFilter::Critical => ev.severity == AuditSeverity::Critical,
                     };
                     if !sev_ok { continue; }
-                    if !q.is_empty() && !ev.message.to_lowercase().contains(&q) && !ev.producer.to_lowercase().contains(&q) {
+                    let fname = ev.file_name.as_deref().unwrap_or("-");
+                    let fpath = ev.file_path.as_deref().unwrap_or("-");
+                    if !q.is_empty()
+                        && !ev.message.to_lowercase().contains(&q)
+                        && !ev.producer.to_lowercase().contains(&q)
+                        && !fname.to_lowercase().contains(&q)
+                        && !fpath.to_lowercase().contains(&q)
+                    {
                         continue;
                     }
                     let color = match ev.severity {
@@ -2564,6 +2592,8 @@ impl CleanQueryApp {
                     ui.monospace(&ev.timestamp[..ev.timestamp.len().min(19)]);
                     ui.colored_label(color, RichText::new(format!("{:?}", ev.severity).to_uppercase()).strong());
                     ui.monospace(&ev.producer);
+                    ui.monospace(fname);
+                    ui.monospace(fpath);
                     ui.label(&ev.message);
                     ui.monospace(&ev.hash);
                     ui.end_row();
@@ -2615,38 +2645,62 @@ impl CleanQueryApp {
                 });
 
             ui.add_space(16.0);
-            ui.label(RichText::new("02. Memory & Limits").strong().color(EMERALD_DARK).size(fs + 2.0));
+            ui.label(RichText::new("02. Memory, File Limits & Throttling").strong().color(EMERALD_DARK).size(fs + 2.0));
             ui.horizontal_wrapped(|ui| {
                 ui.label("Max RAM (MB):");
                 ui.add(egui::DragValue::new(&mut self.config_draft.max_ram_mb).range(256..=65536));
                 ui.label("Max File (MB):");
                 ui.add(egui::DragValue::new(&mut self.config_draft.max_file_size_mb).range(10..=5120));
             });
+            ui.label(
+                RichText::new("Max RAM: Soft memory budget recorded for large files and future spill planning. Max File: Files larger than this limit are stopped before loading.")
+                    .color(SLATE_MUTED)
+                    .size((fs - 2.0).max(11.0)),
+            );
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label("Worker Threads:");
                 ui.add(egui::DragValue::new(&mut self.config_draft.worker_threads).range(1..=64));
                 ui.label("Yield (ms):");
                 ui.add(egui::DragValue::new(&mut self.config_draft.yield_ms).range(0..=500));
             });
+            ui.label(
+                RichText::new("Worker Threads: Background processing concurrency limit. Yield (ms): Short pause between batches so the window stays responsive.")
+                    .color(SLATE_MUTED)
+                    .size((fs - 2.0).max(11.0)),
+            );
 
             ui.add_space(14.0);
             ui.label(RichText::new("03. Directories & Audit Format").strong().color(EMERALD_DARK).size(fs + 2.0));
             ui.horizontal(|ui| { ui.label("Templates Dir: "); ui.add(egui::TextEdit::singleline(&mut self.config_draft.templates_dir).desired_width(340.0)); });
+            ui.label(RichText::new("Folder where saved rule templates (.json) are stored and reloaded when you click Save & Apply.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
+            ui.add_space(4.0);
             ui.horizontal(|ui| { ui.label("Audit Dir:     "); ui.add(egui::TextEdit::singleline(&mut self.config_draft.audit_dir).desired_width(340.0)); });
+            ui.label(RichText::new("Folder where the tamper-evident audit log (cleanquery_filescrub_audit.ndjson or .log) is written.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
+            ui.add_space(4.0);
             ui.horizontal(|ui| { ui.label("Spill Dir:     "); ui.add(egui::TextEdit::singleline(&mut self.config_draft.spill_dir).desired_width(340.0)); });
+            ui.label(RichText::new("Reserved scratch folder for future disk spillover when datasets exceed Max RAM. Validated & saved in config today; nothing is written here during normal runs.").color(AMBER_TEXT).size((fs - 2.0).max(11.0)));
+            ui.add_space(4.0);
             ui.horizontal(|ui| { ui.label("Quarantine Dir:"); ui.add(egui::TextEdit::singleline(&mut self.config_draft.quarantine_dir).desired_width(340.0)); });
+            ui.label(RichText::new("Folder used when writing rejected, duplicate, or bad-row quarantine CSV files alongside exports.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("Audit Format:");
                 ui.selectable_value(&mut self.config_draft.audit_format, AuditFormat::Ndjson, "NDJSON");
                 ui.selectable_value(&mut self.config_draft.audit_format, AuditFormat::Readable, "Readable .log");
             });
+            ui.label(RichText::new("NDJSON enables machine-readable SHA-256 hash chain verification; Readable .log writes plain human-readable text lines.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
 
             ui.add_space(14.0);
             ui.label(RichText::new("04. Enforcement Policies").strong().color(EMERALD_DARK).size(fs + 2.0));
             ui.checkbox(&mut self.config_draft.audit_mask_pii, "Mask PII inside audit logs");
+            ui.label(RichText::new("Automatically hides emails, SSNs, and card numbers inside audit log messages.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
             ui.checkbox(&mut self.config_draft.strict_mode, "Strict mode (abort on first cast error)");
+            ui.label(RichText::new("Stops processing immediately when any type-casting error occurs instead of quarantining rows.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
             ui.checkbox(&mut self.config_draft.read_only_source, "Read-only source lock");
+            ui.label(RichText::new("Guarantees original input files are opened read-only and never overwritten.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
             ui.checkbox(&mut self.config_draft.export_checksum_sidecar, "Write .manifest.json checksum sidecar");
+            ui.label(RichText::new("Creates a small JSON receipt with file hashes and row counts beside every exported file.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
 
             ui.add_space(16.0);
             if ui.add(primary_button("Save & Apply Config", scale)).clicked() {
@@ -2684,13 +2738,18 @@ impl CleanQueryApp {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if let Some(tex) = &self.branding.banner {
                 let avail_w = ui.available_width().min(980.0);
-                let aspect = tex.size_vec2().x / tex.size_vec2().y.max(1.0);
-                let h = (avail_w / aspect).min(170.0);
+                let aspect = (tex.size_vec2().x / tex.size_vec2().y.max(1.0)).max(0.1);
+                let max_h = 180.0;
+                let draw_w = if avail_w / aspect > max_h { max_h * aspect } else { avail_w };
+                let draw_h = draw_w / aspect;
                 egui::Frame::none()
+                    .fill(Color32::from_rgb(6, 36, 29))
                     .stroke(Stroke::new(1.5, EMERALD_ACCENT))
                     .rounding(Rounding::same(6.0))
                     .show(ui, |ui| {
-                        ui.image((tex.id(), Vec2::new(avail_w, h)));
+                        ui.vertical_centered(|ui| {
+                            ui.image((tex.id(), Vec2::new(draw_w, draw_h)));
+                        });
                     });
                 ui.add_space(16.0);
             }
@@ -2744,13 +2803,18 @@ impl CleanQueryApp {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if let Some(tex) = &self.branding.mdi_bg {
                 let avail_w = ui.available_width().min(980.0);
-                let aspect = tex.size_vec2().x / tex.size_vec2().y.max(1.0);
-                let h = (avail_w / aspect).min(200.0);
+                let aspect = (tex.size_vec2().x / tex.size_vec2().y.max(1.0)).max(0.1);
+                let max_h = 300.0;
+                let draw_w = if avail_w / aspect > max_h { max_h * aspect } else { avail_w };
+                let draw_h = draw_w / aspect;
                 egui::Frame::none()
+                    .fill(Color32::from_rgb(6, 36, 29))
                     .stroke(Stroke::new(1.5, EMERALD_ACCENT))
                     .rounding(Rounding::same(6.0))
                     .show(ui, |ui| {
-                        ui.image((tex.id(), Vec2::new(avail_w, h)));
+                        ui.vertical_centered(|ui| {
+                            ui.image((tex.id(), Vec2::new(draw_w, draw_h)));
+                        });
                     });
                 ui.add_space(16.0);
             }
@@ -2942,67 +3006,104 @@ impl CleanQueryApp {
         let fs = self.config.ui_font_size;
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(RichText::new("Screen Help Guide").strong().size(fs + 6.0).color(EMERALD_PRIMARY));
-            ui.label(RichText::new("One quick-reference table for each screen—simple words for every menu item and control.").color(SLATE_MUTED));
-            ui.add_space(10.0);
+            ui.label(RichText::new("Grouped by parent menu—one big box per menu containing simple reference tables for every screen.").color(SLATE_MUTED));
+            ui.add_space(12.0);
 
-            let sections: &[(&str, &str, &[(&str, &str, &str)])] = &[
-                ("help_ingest", "File -> Ingest & Queue", &[
-                    ("Use Existing / Create New / No Template", "Choose whether to reuse saved rules, save new ones, or do a quick one-time run.", "Pick a mode first to unlock file loading."),
-                    ("Open File / Progress Bar", "Loads your dataset safely in chunks with bold live progress and SHA-256.", "Wait for 100% before moving to Validation."),
-                ]),
-                ("help_health", "File -> File Health Check", &[
-                    ("Encoding, Structure & PII Checks", "Checks file health, ragged rows, duplicate headers, and sensitive PII fields.", "Fix any FAIL status before exporting."),
-                ]),
-                ("help_summary", "File -> File Summary & Column Profile", &[
-                    ("Column Profile & Sample Rows", "Shows detected types, blanks, unique counts, min/max values, and real rows.", "Spot messy data before setting cast rules."),
-                ]),
-                ("help_pk", "Validation -> Primary Key & Custom Checks", &[
-                    ("Step 1 — Select Primary Key", "Pick column(s) that uniquely identify each row.", "Live warning appears automatically if duplicates exist."),
-                    ("Step 2 — Deduplication Policy", "Choose keep first, keep last, quarantine all, or report only.", "Resolves duplicate keys cleanly on export."),
-                    ("Custom Validation Rules", "Add Not Null, Regex, Range, Enum, Length, Conditional, or Compare rules.", "Click Run Rules for pass/fail counts."),
-                ]),
-                ("help_schema", "Validation -> Schema & Type Casting", &[
-                    ("Column Name Button (Click to Edit)", "Opens rename, default value, formatting, and preview options.", "Solid green highlight marks the selected column."),
-                    ("Rename Column to", "Changes column header in your template and all exported files.", "Click Reset to restore original name."),
-                    ("Fill Blanks & Apply Rules", "Fills blanks with type-checked defaults and runs chunked casting with ETA.", "Click Apply Rules to Data to cache results."),
-                ]),
-                ("help_export", "Output -> Export Cleaned File", &[
-                    ("Format Selector & Export", "Saves clean output (renamed headers, auto-split Excel), quarantine CSV, and manifest.", "Original source files are never changed."),
-                ]),
-                ("help_report", "Output -> Overall Run Report", &[
-                    ("Run Scorecard & Download", "Summarizes hashes, checks, duplicates, approvals, and deliverables.", "Attach with exports for compliance proof."),
-                ]),
-                ("help_audit", "Governance -> Audit Log Viewer", &[
-                    ("Logs & Verify Hash Chain", "Displays masked history and verifies no entry was tampered with.", "Run verification after critical batches."),
-                ]),
-                ("help_config", "Governance -> Engine Config", &[
-                    ("Memory, Directories & Policies", "Sets RAM cap, threads, Templates Dir, Audit/Spill/Quarantine Dir, and UI scale.", "Templates Dir is reloaded automatically on save."),
-                ]),
+            let groups: &[(&str, &str, &[(&str, &str, &[(&str, &str, &str)])])] = &[
+                (
+                    "File Menu",
+                    "Start here to choose a template, open a file safely, and review its health and profile.",
+                    &[
+                        ("help_ingest", "Ingest & Queue", &[
+                            ("Use Existing / Create New / No Template", "Choose whether to reuse saved rules, save new ones, or do a quick one-time run.", "Pick a mode first to unlock file loading."),
+                            ("Open File / Progress Bar", "Loads your dataset safely in chunks with bold live progress and SHA-256.", "Wait for 100% before moving to Validation."),
+                        ]),
+                        ("help_health", "File Health Check", &[
+                            ("Encoding, Structure & PII Checks", "Checks file health, ragged rows, duplicate headers, and sensitive PII fields.", "Fix any FAIL status before exporting."),
+                        ]),
+                        ("help_summary", "File Summary & Column Profile", &[
+                            ("Column Profile & Sample Rows", "Shows detected types, blanks, unique counts, min/max values, and real rows.", "Spot messy data before setting cast rules."),
+                        ]),
+                    ],
+                ),
+                (
+                    "Validation Menu",
+                    "Check duplicates, enforce custom rules, rename columns, fill blanks, and format types.",
+                    &[
+                        ("help_pk", "Primary Key & Custom Checks", &[
+                            ("Step 1 — Select Primary Key", "Pick column(s) that uniquely identify each row.", "Live warning appears automatically if duplicates exist."),
+                            ("Step 2 — Deduplication Policy", "Choose keep first, keep last, quarantine all, or report only.", "Resolves duplicate keys cleanly on export."),
+                            ("Custom Validation Rules", "Add Not Null, Regex, Range, Enum, Length, Conditional, or Compare rules.", "Click Run Rules for pass/fail counts."),
+                        ]),
+                        ("help_schema", "Schema & Type Casting", &[
+                            ("Column Name Button (Click to Edit)", "Opens rename, default value, formatting, and preview options.", "Solid green highlight marks the selected column."),
+                            ("Rename Column to", "Changes column header in your template and all exported files.", "Click Reset to restore original name."),
+                            ("Fill Blanks & Apply Rules", "Fills blanks with type-checked defaults and runs chunked casting with ETA.", "Click Apply Rules to Data to cache results."),
+                        ]),
+                    ],
+                ),
+                (
+                    "Output Menu",
+                    "Export cleaned deliverables safely and generate audit-ready run reports.",
+                    &[
+                        ("help_export", "Export Cleaned File", &[
+                            ("Format Selector & Export", "Saves clean output (renamed headers, auto-split Excel), quarantine CSV, and manifest.", "Original source files are never changed."),
+                        ]),
+                        ("help_report", "Overall Run Report", &[
+                            ("Run Scorecard & Download", "Summarizes hashes, checks, duplicates, approvals, and deliverables.", "Attach with exports for compliance proof."),
+                        ]),
+                    ],
+                ),
+                (
+                    "Governance Menu",
+                    "Inspect tamper-evident history and tune engine folders, limits, and display scale.",
+                    &[
+                        ("help_audit", "Audit Log Viewer", &[
+                            ("Logs, File Name/Path & Verify Chain", "Displays masked history with file name/path columns and verifies SHA-256 chain integrity.", "Filter by filename to compare test runs."),
+                        ]),
+                        ("help_config", "Engine Config", &[
+                            ("Memory, Directories & Policies", "Sets RAM cap, max file size, threads, Templates Dir, Audit/Spill/Quarantine Dir, and UI scale.", "Templates Dir is reloaded automatically on save."),
+                        ]),
+                    ],
+                ),
             ];
 
-            for (id, title, rows) in sections {
+            for (menu_title, menu_desc, tables) in groups {
                 egui::Frame::none()
-                    .fill(Color32::WHITE)
-                    .stroke(Stroke::new(1.0, SLATE_BORDER))
-                    .rounding(Rounding::same(5.0))
-                    .inner_margin(egui::Margin::same(10.0))
+                    .fill(Color32::from_rgb(240, 253, 244))
+                    .stroke(Stroke::new(2.0, EMERALD_PRIMARY))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::same(14.0))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(*title).strong().color(EMERALD_DARK).size(fs + 1.0));
-                        ui.add_space(4.0);
-                        egui::Grid::new(*id).striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
-                            ui.label(RichText::new("Menu Item / Option").strong().color(SLATE_TEXT));
-                            ui.label(RichText::new("What It Does (Simple Words)").strong().color(SLATE_TEXT));
-                            ui.label(RichText::new("Tip").strong().color(SLATE_TEXT));
-                            ui.end_row();
-                            for (item, desc, tip) in *rows {
-                                ui.label(RichText::new(*item).strong());
-                                ui.label(*desc);
-                                ui.label(RichText::new(*tip).color(EMERALD_DARK));
-                                ui.end_row();
-                            }
-                        });
+                        ui.label(RichText::new(*menu_title).strong().color(EMERALD_PRIMARY).size(fs + 4.0));
+                        ui.label(RichText::new(*menu_desc).color(SLATE_MUTED));
+                        ui.add_space(10.0);
+                        for (id, title, rows) in *tables {
+                            egui::Frame::none()
+                                .fill(Color32::WHITE)
+                                .stroke(Stroke::new(1.0, EMERALD_LIGHT_BORDER))
+                                .rounding(Rounding::same(5.0))
+                                .inner_margin(egui::Margin::same(10.0))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(*title).strong().color(EMERALD_DARK).size(fs + 1.0));
+                                    ui.add_space(4.0);
+                                    egui::Grid::new(*id).striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
+                                        ui.label(RichText::new("Menu Item / Option").strong().color(SLATE_TEXT));
+                                        ui.label(RichText::new("What It Does (Simple Words)").strong().color(SLATE_TEXT));
+                                        ui.label(RichText::new("Tip").strong().color(SLATE_TEXT));
+                                        ui.end_row();
+                                        for (item, desc, tip) in *rows {
+                                            ui.label(RichText::new(*item).strong());
+                                            ui.label(*desc);
+                                            ui.label(RichText::new(*tip).color(EMERALD_DARK));
+                                            ui.end_row();
+                                        }
+                                    });
+                                });
+                            ui.add_space(8.0);
+                        }
                     });
-                ui.add_space(8.0);
+                ui.add_space(12.0);
             }
         });
     }
@@ -3188,8 +3289,13 @@ impl eframe::App for CleanQueryApp {
                         inner_rect.min,
                         Pos2::new(inner_rect.max.x, (inner_rect.min.y + title_h).min(inner_rect.max.y)),
                     );
+                    let footer_h = if inner_rect.height() > 260.0 { 32.0 } else { 0.0 };
                     let body_rect = Rect::from_min_max(
                         Pos2::new(inner_rect.min.x + 2.0, title_rect.max.y),
+                        Pos2::new(inner_rect.max.x - 2.0, (inner_rect.max.y - 2.0 - footer_h).max(title_rect.max.y)),
+                    );
+                    let footer_rect = Rect::from_min_max(
+                        Pos2::new(inner_rect.min.x + 2.0, body_rect.max.y),
                         Pos2::new(inner_rect.max.x - 2.0, inner_rect.max.y - 2.0),
                     );
 
@@ -3253,6 +3359,45 @@ impl eframe::App for CleanQueryApp {
                             FormKind::AboutHelp => self.render_about_help_body(ui),
                         });
                     });
+
+                    // Consistent CleanQuery branding footer strip across every child form
+                    if footer_h > 0.0 {
+                        painter.rect_filled(
+                            footer_rect,
+                            Rounding { nw: 0.0, ne: 0.0, sw: 5.0, se: 5.0 },
+                            EMERALD_SOFT,
+                        );
+                        painter.line_segment(
+                            [footer_rect.left_top(), footer_rect.right_top()],
+                            Stroke::new(1.0, EMERALD_LIGHT_BORDER),
+                        );
+                        let footer_inner = footer_rect.shrink2(Vec2::new(12.0, 2.0));
+                        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(footer_inner), |ui| {
+                            ui.set_min_size(footer_inner.size());
+                            ui.horizontal_centered(|ui| {
+                                if let Some(tex) = &self.branding.logo_horizontal {
+                                    ui.image((tex.id(), Vec2::new(22.0, 22.0)));
+                                }
+                                ui.label(
+                                    RichText::new("CleanQuery-FileScrub · Clean Data. Clear Answers.")
+                                        .color(EMERALD_DARK)
+                                        .strong()
+                                        .size((self.config.ui_font_size - 2.0).max(11.0)),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.hyperlink_to(
+                                        RichText::new("LinkedIn").color(EMERALD_PRIMARY).size((self.config.ui_font_size - 2.0).max(11.0)),
+                                        "https://www.linkedin.com/company/cleanquery/",
+                                    );
+                                    ui.label(
+                                        RichText::new("cleanquery77@protonmail.com ·")
+                                            .color(SLATE_MUTED)
+                                            .size((self.config.ui_font_size - 2.0).max(11.0)),
+                                    );
+                                });
+                            });
+                        });
+                    }
 
                     if close_clicked {
                         FormAudit::new(self.audit_sink.clone(), "MdiShell")

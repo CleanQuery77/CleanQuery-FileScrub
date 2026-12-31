@@ -32,6 +32,8 @@ export const AuditLogForm: React.FC<AuditLogFormProps> = ({ events, config }) =>
         return (
           e.message.toLowerCase().includes(q) ||
           e.producer.toLowerCase().includes(q) ||
+          (e.fileName?.toLowerCase().includes(q) ?? false) ||
+          (e.filePath?.toLowerCase().includes(q) ?? false) ||
           (e.errorCode?.toLowerCase().includes(q) ?? false) ||
           e.correlationId.toLowerCase().includes(q)
         );
@@ -106,7 +108,7 @@ export const AuditLogForm: React.FC<AuditLogFormProps> = ({ events, config }) =>
           type="text"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search message, code, correlation ID..."
+          placeholder="Search message, file name, path, code, correlation ID..."
           className="flex-1 min-w-[180px] px-2.5 py-1 text-[12px] border border-slate-300 rounded"
         />
       </div>
@@ -115,12 +117,14 @@ export const AuditLogForm: React.FC<AuditLogFormProps> = ({ events, config }) =>
         <table className="w-full text-left border-collapse text-[11.5px]">
           <thead>
             <tr className="bg-emerald-50/50 border-b border-emerald-200/80 text-[#065f46]">
-              <th className="py-1.5 px-2 font-medium">When (UTC)</th>
-              <th className="py-1.5 px-2 font-medium">Level</th>
-              <th className="py-1.5 px-2 font-medium">Actor</th>
-              <th className="py-1.5 px-2 font-medium">Producer</th>
+              <th className="py-1.5 px-2 font-medium whitespace-nowrap">When (UTC)</th>
+              <th className="py-1.5 px-2 font-medium whitespace-nowrap">Level</th>
+              <th className="py-1.5 px-2 font-medium whitespace-nowrap">Actor</th>
+              <th className="py-1.5 px-2 font-medium whitespace-nowrap">Producer</th>
+              <th className="py-1.5 px-2 font-medium whitespace-nowrap">File Name</th>
+              <th className="py-1.5 px-2 font-medium whitespace-nowrap">File Path</th>
               <th className="py-1.5 px-2 font-medium">Message</th>
-              <th className="py-1.5 px-2 font-medium text-right">Chain Hash</th>
+              <th className="py-1.5 px-2 font-medium text-right whitespace-nowrap">Chain Hash</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
@@ -142,6 +146,10 @@ export const AuditLogForm: React.FC<AuditLogFormProps> = ({ events, config }) =>
                 </td>
                 <td className="py-1.5 px-2 text-slate-600 whitespace-nowrap">{e.actor}</td>
                 <td className="py-1.5 px-2 text-slate-800 whitespace-nowrap">{e.producer}</td>
+                <td className="py-1.5 px-2 text-[#065f46] font-medium whitespace-nowrap">{e.fileName || '—'}</td>
+                <td className="py-1.5 px-2 text-slate-500 max-w-[220px] truncate" title={e.filePath || ''}>
+                  {e.filePath || '—'}
+                </td>
                 <td className="py-1.5 px-2 font-sans text-[12px] text-slate-800 max-w-md">
                   {e.errorCode && <span className="font-mono text-[11px] text-red-700 mr-1.5">[{e.errorCode}]</span>}
                   {e.message}

@@ -796,6 +796,10 @@ pub struct AuditEvent {
     pub correlation_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
     pub message: String,
     pub prev_hash: String,
     pub hash: String,
@@ -842,11 +846,14 @@ pub trait AuditSink: Send + Sync {
     fn emit(&self, severity: AuditSeverity, producer: &str, actor: &str, cid: &str, code: Option<ErrorCode>, message: &str);
     fn events(&self) -> Vec<AuditEvent>;
     fn log_path(&self) -> &Path;
+    fn set_active_file(&self, _file_name: Option<String>, _file_path: Option<String>) {}
 }
 
 struct SinkState {
     seq: u64,
     last_hash: String,
+    active_file_name: Option<String>,
+    active_file_path: Option<String>,
     events: Vec<AuditEvent>,
 }
 
@@ -875,6 +882,8 @@ impl HashChainAuditSink {
             state: Mutex::new(SinkState {
                 seq: 0,
                 last_hash: "0000000000000000".to_string(),
+                active_file_name: None,
+                active_file_path: None,
                 events: Vec::new(),
             }),
         });
@@ -896,17 +905,26 @@ impl HashChainAuditSink {
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&self.path) {
             let line = match self.format {
                 AuditFormat::Ndjson => serde_json::to_string(ev).unwrap_or_default(),
-                AuditFormat::Readable => format!(
-                    "{} [{:?}] {} ({}) {} {}\\n",
-                    ev.timestamp,
-                    ev.severity,
-                    ev.producer,
-                    ev.actor,
-                    ev.error_code.as_deref().unwrap_or("-"),
-                    ev.message
-                )
-                .trim_end()
-                .to_string(),
+                AuditFormat::Readable => {
+                    let file_ctx = match (&ev.file_name, &ev.file_path) {
+                        (Some(n), Some(p)) => format!(" | file:{n} | path:{p}"),
+                        (Some(n), None) => format!(" | file:{n}"),
+                        (None, Some(p)) => format!(" | path:{p}"),
+                        (None, None) => String::new(),
+                    };
+                    format!(
+                        "{} [{:?}] {} ({}) {}{} {}\\n",
+                        ev.timestamp,
+                        ev.severity,
+                        ev.producer,
+                        ev.actor,
+                        ev.error_code.as_deref().unwrap_or("-"),
+                        file_ctx,
+                        ev.message
+                    )
+                    .trim_end()
+                    .to_string()
+                }
             };
             let _ = writeln!(file, "{line}");
         }
@@ -929,6 +947,8 @@ impl AuditSink for HashChainAuditSink {
             actor: actor.to_string(),
             correlation_id: cid.to_string(),
             error_code: code.map(|c| c.as_str().to_string()),
+            file_name: st.active_file_name.clone(),
+            file_path: st.active_file_path.clone(),
             message: safe_msg,
             prev_hash: prev,
             hash: hash.clone(),
@@ -944,6 +964,12 @@ impl AuditSink for HashChainAuditSink {
 
     fn log_path(&self) -> &Path {
         &self.path
+    }
+
+    fn set_active_file(&self, file_name: Option<String>, file_path: Option<String>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_file_name = file_name;
+        st.active_file_path = file_path;
     }
 }
 

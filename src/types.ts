@@ -26,6 +26,8 @@ export interface AuditEvent {
   actor: string;
   correlationId: string;
   errorCode?: string;
+  fileName?: string;
+  filePath?: string;
   message: string;
   context?: string;
   prevHash: string;

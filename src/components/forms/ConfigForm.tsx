@@ -133,8 +133,8 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
       <div className="space-y-3 border-t border-slate-100 pt-4">
         <div className="text-[12px] font-semibold text-[#065f46]">02. Memory, File Limits &amp; Throttling</div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <label className="block">
-            <span className="text-[12px] text-slate-600">Max RAM Budget (MB)</span>
+          <label className="block space-y-1">
+            <span className="text-[12px] font-medium text-slate-800">Max RAM Budget (MB)</span>
             <input
               type="number"
               min={256}
@@ -142,11 +142,14 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
               step={256}
               value={draft.maxRamMb}
               onChange={(e) => update('maxRamMb', Number(e.target.value))}
-              className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
+              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
             />
+            <span className="block text-[11px] text-slate-500 leading-snug">
+              Sets the target memory used to calculate safe reading chunk sizes and processing batch sizes.
+            </span>
           </label>
-          <label className="block">
-            <span className="text-[12px] text-slate-600">Max File Size Guard (MB)</span>
+          <label className="block space-y-1">
+            <span className="text-[12px] font-medium text-slate-800">Max File Size Guard (MB)</span>
             <input
               type="number"
               min={10}
@@ -154,30 +157,39 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
               step={10}
               value={draft.maxFileSizeMb}
               onChange={(e) => update('maxFileSizeMb', Number(e.target.value))}
-              className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
+              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
             />
+            <span className="block text-[11px] text-slate-500 leading-snug">
+              Blocks loading any file larger than this limit to protect your system from accidental huge uploads.
+            </span>
           </label>
-          <label className="block">
-            <span className="text-[12px] text-slate-600">Worker Threads</span>
+          <label className="block space-y-1">
+            <span className="text-[12px] font-medium text-slate-800">Worker Threads</span>
             <input
               type="number"
               min={1}
               max={32}
               value={draft.workerThreads}
               onChange={(e) => update('workerThreads', Number(e.target.value))}
-              className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
+              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
             />
+            <span className="block text-[11px] text-slate-500 leading-snug">
+              Controls how many CPU workers are planned in the Rust configuration for parallel tasks.
+            </span>
           </label>
-          <label className="block">
-            <span className="text-[12px] text-slate-600">Background Yield (ms)</span>
+          <label className="block space-y-1">
+            <span className="text-[12px] font-medium text-slate-800">Background Yield (ms)</span>
             <input
               type="number"
               min={0}
               max={500}
               value={draft.yieldMs}
               onChange={(e) => update('yieldMs', Number(e.target.value))}
-              className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
+              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
             />
+            <span className="block text-[11px] text-slate-500 leading-snug">
+              Short pause between batches so screens and progress bars stay smooth. Use 0 for max speed.
+            </span>
           </label>
         </div>
       </div>
@@ -186,78 +198,99 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
       <div className="space-y-3 border-t border-slate-100 pt-4">
         <div className="text-[12px] font-semibold text-[#065f46]">03. Directories &amp; Audit Format</div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <label className="block">
-            <span className="text-[12px] text-slate-600">Templates Directory</span>
+          <label className="block space-y-1">
+            <span className="text-[12px] font-medium text-slate-800">Templates Directory</span>
             <input
               type="text"
               value={draft.templatesDir}
               onChange={(e) => update('templatesDir', e.target.value)}
               placeholder="./templates"
-              className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono text-[12px]"
+              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono text-[12px]"
             />
+            <span className="block text-[11px] text-slate-500 leading-snug">
+              Folder where reusable rule templates (columns, renames, defaults, PK &amp; checks) are loaded and saved.
+            </span>
           </label>
-          <label className="block">
-            <span className="text-[12px] text-slate-600">Audit Log Directory</span>
+          <label className="block space-y-1">
+            <span className="text-[12px] font-medium text-slate-800">Audit Log Directory</span>
             <input
               type="text"
               value={draft.auditDir}
               onChange={(e) => update('auditDir', e.target.value)}
-              className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono text-[12px]"
+              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono text-[12px]"
             />
+            <span className="block text-[11px] text-slate-500 leading-snug">
+              Folder where tamper-evident activity logs (.log or .ndjson) are stored for compliance review.
+            </span>
           </label>
-          <label className="block">
-            <span className="text-[12px] text-slate-600">Spill-to-Disk Directory</span>
+          <label className="block space-y-1">
+            <span className="text-[12px] font-medium text-slate-800">Spill-to-Disk Directory</span>
             <input
               type="text"
               value={draft.spillDir}
               onChange={(e) => update('spillDir', e.target.value)}
-              className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono text-[12px]"
+              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono text-[12px]"
             />
+            <span className="block text-[11px] text-slate-500 leading-snug">
+              Reserved scratch folder for temporary disk overflow when future out-of-core processing exceeds RAM. Today it is validated and saved in config; nothing is written here yet during normal runs.
+            </span>
           </label>
-          <label className="block">
-            <span className="text-[12px] text-slate-600">Quarantine Dead-Letter Dir</span>
+          <label className="block space-y-1">
+            <span className="text-[12px] font-medium text-slate-800">Quarantine Dead-Letter Dir</span>
             <input
               type="text"
               value={draft.quarantineDir}
               onChange={(e) => update('quarantineDir', e.target.value)}
-              className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono text-[12px]"
+              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono text-[12px]"
             />
+            <span className="block text-[11px] text-slate-500 leading-snug">
+              Folder where rejected or duplicate rows are separated out during export for manual review.
+            </span>
           </label>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <label className="block">
-            <span className="text-[12px] text-slate-600">Audit File Format</span>
+          <label className="block space-y-1">
+            <span className="text-[12px] font-medium text-slate-800">Audit File Format</span>
             <select
               value={draft.auditFormat}
               onChange={(e) => update('auditFormat', e.target.value as EngineConfig['auditFormat'])}
-              className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
             >
               <option value="readable">Human-Readable Log (.log)</option>
               <option value="ndjson">Structured NDJSON (.ndjson)</option>
             </select>
+            <span className="block text-[11px] text-slate-500 leading-snug">
+              Pick easy-to-read text (.log) for humans or structured lines (.ndjson) for hash-chain checks and SIEM tools.
+            </span>
           </label>
-          <label className="block">
-            <span className="text-[12px] text-slate-600">Rotation Size (MB)</span>
+          <label className="block space-y-1">
+            <span className="text-[12px] font-medium text-slate-800">Rotation Size (MB)</span>
             <input
               type="number"
               min={5}
               max={1024}
               value={draft.auditRotationMb}
               onChange={(e) => update('auditRotationMb', Number(e.target.value))}
-              className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
+              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
             />
+            <span className="block text-[11px] text-slate-500 leading-snug">
+              Maximum size of a single audit log file before starting a fresh rotated file (used in Rust config).
+            </span>
           </label>
-          <label className="block">
-            <span className="text-[12px] text-slate-600">Retention Window (Days)</span>
+          <label className="block space-y-1">
+            <span className="text-[12px] font-medium text-slate-800">Retention Window (Days)</span>
             <input
               type="number"
               min={7}
               max={3650}
               value={draft.auditRetentionDays}
               onChange={(e) => update('auditRetentionDays', Number(e.target.value))}
-              className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
+              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
             />
+            <span className="block text-[11px] text-slate-500 leading-snug">
+              Target number of days to keep historical audit logs before archiving or pruning.
+            </span>
           </label>
         </div>
       </div>
