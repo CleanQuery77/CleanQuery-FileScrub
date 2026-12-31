@@ -83,15 +83,15 @@ export const MdiWindow: React.FC<MdiWindowProps> = ({
       {/* Maximized Scrollable Form Body (scaled via CSS vars from Engine Config) */}
       <div className="flex-1 overflow-auto p-6 bg-white mdi-form-body">{children}</div>
 
-      {/* Subtle Consistent Form Branding Footer */}
-      <div className="h-8 px-4 bg-[#f8fafc] border-t border-emerald-200/80 flex items-center justify-between gap-3 shrink-0 overflow-hidden">
+      {/* Consistent Form Branding Footer with Bottom-Right Square Logo */}
+      <div className="h-12 px-4 bg-[#f8fafc] border-t border-emerald-200/80 flex items-center justify-between gap-3 shrink-0 overflow-hidden">
         <div className="flex items-center gap-2 min-w-0">
           <img
             src="/assets/aistudio/02_CleanQuery_LinkedIn_Profile_Logo_Square_300x300_bf7f0cbb.png"
             alt="CleanQuery"
-            className="w-5 h-5 object-contain rounded-sm bg-white border border-slate-200 shrink-0"
+            className="w-6 h-6 object-contain rounded-sm bg-white border border-slate-200 shrink-0"
           />
-          <span className="text-[11px] font-semibold text-[#065f46] truncate">
+          <span className="text-[11.5px] font-semibold text-[#065f46] truncate">
             CleanQuery-FileScrub
           </span>
           <span className="hidden sm:inline text-[11px] text-slate-400">·</span>
@@ -100,12 +100,6 @@ export const MdiWindow: React.FC<MdiWindowProps> = ({
           </span>
         </div>
         <div className="flex items-center gap-3 shrink-0">
-          <img
-            src="/assets/aistudio/07_CleanQuery_Icon_Only_Wide_Banner_1584x396_698cae6f.png"
-            alt=""
-            aria-hidden="true"
-            className="hidden md:block h-5 w-auto object-cover rounded-[2px] opacity-80"
-          />
           <a
             href="https://www.linkedin.com/company/cleanquery/"
             target="_blank"
@@ -114,6 +108,13 @@ export const MdiWindow: React.FC<MdiWindowProps> = ({
           >
             LinkedIn
           </a>
+          <div className="w-9 h-9 rounded bg-white border border-[#047857]/60 p-0.5 shrink-0 flex items-center justify-center shadow-xs">
+            <img
+              src="/assets/aistudio/01_CleanQuery_Square_Vertical_Logo_300x300_f28bec0c.png"
+              alt="CleanQuery Square Branding"
+              className="w-full h-full object-contain"
+            />
+          </div>
         </div>
       </div>
     </section>

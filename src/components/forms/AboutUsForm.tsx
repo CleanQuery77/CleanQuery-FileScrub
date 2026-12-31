@@ -5,7 +5,6 @@ import { FORMAT_SPECS } from '../../engine/formats';
 const LOGO_VERTICAL_URL = '/assets/aistudio/01_CleanQuery_Square_Vertical_Logo_300x300_f28bec0c.png';
 const LOGO_SQUARE_URL = '/assets/aistudio/02_CleanQuery_LinkedIn_Profile_Logo_Square_300x300_bf7f0cbb.png';
 const COVER_BANNER_URL = '/assets/aistudio/03_CleanQuery_LinkedIn_Company_Cover_Banner_1128x191_5a2d19ed.png';
-const HERO_URL = '/assets/aistudio/04_CleanQuery_LinkedIn_Article_Header_1920x1080_0d7908ed.png';
 const FOOTER_BANNER_URL = '/assets/aistudio/05_CleanQuery_Website_Footer_or_Personal_Banner_1584x396_fe152cfb.png';
 const LINKEDIN_URL = 'https://www.linkedin.com/company/cleanquery/';
 
@@ -331,8 +330,12 @@ export const AboutAppForm: React.FC = () => (
 
 export const AboutUsForm: React.FC = () => (
   <div className="max-w-5xl space-y-6 text-slate-800">
-    <div className="rounded-md overflow-hidden border-2 border-[#10B981] shadow-sm bg-[#06241d] flex items-center justify-center">
-      <img src={HERO_URL} alt="CleanQuery — Clean Data. Clear Answers." className="w-full h-auto max-h-[380px] object-contain block" />
+    <div className="rounded-md overflow-hidden border-2 border-[#10B981] shadow-sm bg-[#06241d]">
+      <img
+        src={COVER_BANNER_URL}
+        alt="CleanQuery — Clean Data. Clear Answers."
+        className="w-full h-auto block"
+      />
     </div>
 
     <div className="flex flex-wrap items-center justify-between gap-5">
@@ -721,88 +724,112 @@ export const AboutHelpForm: React.FC = () => {
   }).filter((s): s is HelpScreenSection => s !== null);
 
   const MENU_ORDER = ['File', 'Validation', 'Output', 'Governance', 'About'];
+  const MENU_THEME: Record<string, { border: string; bg: string; headerBg: string; headerText: string; badge: string }> = {
+    File: {
+      border: 'border-emerald-700',
+      bg: 'bg-emerald-50/40',
+      headerBg: 'bg-emerald-700',
+      headerText: 'text-white',
+      badge: 'bg-emerald-100 text-emerald-900',
+    },
+    Validation: {
+      border: 'border-sky-700',
+      bg: 'bg-sky-50/40',
+      headerBg: 'bg-sky-700',
+      headerText: 'text-white',
+      badge: 'bg-sky-100 text-sky-900',
+    },
+    Output: {
+      border: 'border-amber-700',
+      bg: 'bg-amber-50/40',
+      headerBg: 'bg-amber-700',
+      headerText: 'text-white',
+      badge: 'bg-amber-100 text-amber-900',
+    },
+    Governance: {
+      border: 'border-indigo-700',
+      bg: 'bg-indigo-50/40',
+      headerBg: 'bg-indigo-700',
+      headerText: 'text-white',
+      badge: 'bg-indigo-100 text-indigo-900',
+    },
+    About: {
+      border: 'border-teal-700',
+      bg: 'bg-teal-50/40',
+      headerBg: 'bg-teal-700',
+      headerText: 'text-white',
+      badge: 'bg-teal-100 text-teal-900',
+    },
+  };
+
   const groupedSections = MENU_ORDER.map((menuName) => ({
     menu: menuName,
     screens: filteredSections.filter((s) => s.menu === menuName),
   })).filter((g) => g.screens.length > 0);
 
   return (
-    <div className="max-w-6xl space-y-6 text-slate-800">
-      <div className="rounded-md overflow-hidden border border-[#10B981]/60 bg-[#06241d]">
-        <img src={COVER_BANNER_URL} alt="CleanQuery Help Guide" className="w-full h-auto block" />
-      </div>
-
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex items-start gap-3">
-          <div className="p-2.5 rounded-md bg-emerald-50 border border-[#10B981]/60 text-[#047857] shrink-0">
-            <HelpCircle className="w-6 h-6" />
-          </div>
-          <div>
-            <h3 className="text-[22px] font-bold text-[#047857] leading-tight">Screen Help Guide</h3>
-            <p className="text-[13px] text-slate-600 mt-1">
-              Organized by parent menu—each bordered box groups the screens and tables that appear under that menu.
-            </p>
-          </div>
+    <div className="w-full space-y-2.5 text-slate-800">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-emerald-200">
+        <div className="flex items-center gap-2">
+          <HelpCircle className="w-5 h-5 text-[#047857] shrink-0" />
+          <h3 className="text-[16px] font-bold text-[#047857] leading-tight">Screen Help Guide</h3>
+          <span className="hidden md:inline text-[11.5px] text-slate-500">
+            All parent menus arranged in one screen view
+          </span>
         </div>
-        <div className="relative w-full sm:w-64">
-          <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+        <div className="relative w-full sm:w-60">
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
           <input
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search menu, screen or option..."
-            className="w-full pl-8 pr-3 py-1.5 text-[12.5px] border border-slate-300 rounded-md bg-white"
+            placeholder="Filter menu or option..."
+            className="w-full pl-8 pr-2.5 py-1 text-[11.5px] border border-slate-300 rounded bg-white"
           />
         </div>
       </div>
 
-      <div className="space-y-6">
-        {groupedSections.map((group) => (
-          <section
-            key={group.menu}
-            className="rounded-lg border-2 border-[#047857] bg-emerald-50/30 p-4 sm:p-5 space-y-4 shadow-sm"
-          >
-            <div className="flex items-center justify-between gap-3 border-b-2 border-[#10B981]/60 pb-2.5">
-              <h4 className="text-[18px] font-bold text-[#065f46] tracking-tight">
-                {group.menu} Menu
-              </h4>
-              <span className="text-[11.5px] font-semibold text-[#047857] bg-white border border-emerald-300 rounded px-2.5 py-0.5">
-                {group.screens.length} {group.screens.length === 1 ? 'screen' : 'screens'}
-              </span>
-            </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 items-start">
+        {groupedSections.map((group) => {
+          const theme = MENU_THEME[group.menu] ?? MENU_THEME.File;
+          return (
+            <section
+              key={group.menu}
+              className={`rounded-md border-2 ${theme.border} ${theme.bg} overflow-hidden shadow-xs`}
+            >
+              <div className={`flex items-center justify-between gap-2 px-2.5 py-1.5 ${theme.headerBg} ${theme.headerText}`}>
+                <h4 className="text-[12.5px] font-bold tracking-tight">{group.menu} Menu</h4>
+                <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${theme.badge}`}>
+                  {group.screens.length}
+                </span>
+              </div>
 
-            <div className="space-y-4">
-              {group.screens.map((sec) => (
-                <div key={sec.screen} className="rounded-md border border-slate-300 bg-white overflow-hidden shadow-xs">
-                  <div className="px-4 py-2.5 bg-emerald-50/80 border-b border-emerald-200">
-                    <h5 className="text-[14.5px] font-bold text-[#065f46]">{sec.screen}</h5>
-                    <p className="text-[12px] text-slate-600 mt-0.5">{sec.intro}</p>
-                  </div>
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse text-[12.5px]">
-                      <thead>
-                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-700">
-                          <th className="py-2 pl-4 pr-3 font-semibold whitespace-nowrap w-56">Menu Item / Option</th>
-                          <th className="py-2 pr-3 font-semibold">What It Does (Simple Words)</th>
-                          <th className="py-2 pr-4 font-semibold w-72">Helpful Tip</th>
-                        </tr>
-                      </thead>
+              <div className="p-2 space-y-2">
+                {group.screens.map((sec) => (
+                  <div key={sec.screen} className="rounded border border-slate-200 bg-white overflow-hidden">
+                    <div className="px-2 py-1 bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-800">
+                      {sec.screen}
+                    </div>
+                    <table className="w-full text-left border-collapse text-[10.5px] leading-snug">
                       <tbody className="divide-y divide-slate-100 align-top">
                         {sec.rows.map((r) => (
-                          <tr key={r.item} className="hover:bg-emerald-50/25">
-                            <td className="py-2.5 pl-4 pr-3 font-semibold text-slate-900">{r.item}</td>
-                            <td className="py-2.5 pr-3 text-slate-700 leading-relaxed">{r.whatItDoes}</td>
-                            <td className="py-2.5 pr-4 text-[#065f46] text-[12px]">{r.tip}</td>
+                          <tr key={r.item} className="hover:bg-slate-50">
+                            <td className="py-1 pl-2 pr-1.5 font-semibold text-slate-900 w-[34%]">
+                              {r.item}
+                            </td>
+                            <td className="py-1 pr-2 text-slate-600">
+                              {r.whatItDoes}
+                            </td>
                           </tr>
                         ))}
                       </tbody>
                     </table>
                   </div>
-                </div>
-              ))}
-            </div>
-          </section>
-        ))}
+                ))}
+              </div>
+            </section>
+          );
+        })}
       </div>
     </div>
   );

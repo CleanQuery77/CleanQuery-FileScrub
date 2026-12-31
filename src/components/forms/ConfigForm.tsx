@@ -144,8 +144,8 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
               onChange={(e) => update('maxRamMb', Number(e.target.value))}
               className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
             />
-            <span className="block text-[11px] text-slate-500 leading-snug">
-              Sets the target memory used to calculate safe reading chunk sizes and processing batch sizes.
+            <span className="block text-[11px] text-sky-700 font-medium leading-snug">
+              [Sets the target memory used to calculate safe reading chunk sizes and processing batch sizes.]
             </span>
           </label>
           <label className="block space-y-1">
@@ -159,8 +159,8 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
               onChange={(e) => update('maxFileSizeMb', Number(e.target.value))}
               className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
             />
-            <span className="block text-[11px] text-slate-500 leading-snug">
-              Blocks loading any file larger than this limit to protect your system from accidental huge uploads.
+            <span className="block text-[11px] text-sky-700 font-medium leading-snug">
+              [Blocks loading any file larger than this limit to protect your system from accidental huge uploads.]
             </span>
           </label>
           <label className="block space-y-1">
@@ -173,8 +173,8 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
               onChange={(e) => update('workerThreads', Number(e.target.value))}
               className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
             />
-            <span className="block text-[11px] text-slate-500 leading-snug">
-              Controls how many CPU workers are planned in the Rust configuration for parallel tasks.
+            <span className="block text-[11px] text-sky-700 font-medium leading-snug">
+              [Controls how many CPU workers are planned in the Rust configuration for parallel tasks.]
             </span>
           </label>
           <label className="block space-y-1">
@@ -187,8 +187,8 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
               onChange={(e) => update('yieldMs', Number(e.target.value))}
               className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
             />
-            <span className="block text-[11px] text-slate-500 leading-snug">
-              Short pause between batches so screens and progress bars stay smooth. Use 0 for max speed.
+            <span className="block text-[11px] text-sky-700 font-medium leading-snug">
+              [Short pause between batches so screens and progress bars stay smooth. Use 0 for max speed.]
             </span>
           </label>
         </div>
@@ -207,8 +207,8 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
               placeholder="./templates"
               className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono text-[12px]"
             />
-            <span className="block text-[11px] text-slate-500 leading-snug">
-              Folder where reusable rule templates (columns, renames, defaults, PK &amp; checks) are loaded and saved.
+            <span className="block text-[11px] text-sky-700 font-medium leading-snug">
+              [Folder where reusable rule templates (columns, renames, defaults, PK &amp; checks) are loaded and saved.]
             </span>
           </label>
           <label className="block space-y-1">
@@ -219,8 +219,8 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
               onChange={(e) => update('auditDir', e.target.value)}
               className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono text-[12px]"
             />
-            <span className="block text-[11px] text-slate-500 leading-snug">
-              Folder where tamper-evident activity logs (.log or .ndjson) are stored for compliance review.
+            <span className="block text-[11px] text-sky-700 font-medium leading-snug">
+              [Folder where tamper-evident activity logs (.log or .ndjson) are stored for compliance review.]
             </span>
           </label>
           <label className="block space-y-1">
@@ -231,8 +231,8 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
               onChange={(e) => update('spillDir', e.target.value)}
               className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono text-[12px]"
             />
-            <span className="block text-[11px] text-slate-500 leading-snug">
-              Reserved scratch folder for temporary disk overflow when future out-of-core processing exceeds RAM. Today it is validated and saved in config; nothing is written here yet during normal runs.
+            <span className="block text-[11px] text-amber-700 font-medium leading-snug">
+              [Reserved scratch folder for temporary disk overflow when future out-of-core processing exceeds RAM. Today it is validated and saved in config; nothing is written here yet during normal runs.]
             </span>
           </label>
           <label className="block space-y-1">
@@ -243,8 +243,8 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
               onChange={(e) => update('quarantineDir', e.target.value)}
               className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono text-[12px]"
             />
-            <span className="block text-[11px] text-slate-500 leading-snug">
-              Folder where rejected or duplicate rows are separated out during export for manual review.
+            <span className="block text-[11px] text-sky-700 font-medium leading-snug">
+              [Folder where rejected or duplicate rows are separated out during export for manual review.]
             </span>
           </label>
         </div>
@@ -260,8 +260,8 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
               <option value="readable">Human-Readable Log (.log)</option>
               <option value="ndjson">Structured NDJSON (.ndjson)</option>
             </select>
-            <span className="block text-[11px] text-slate-500 leading-snug">
-              Pick easy-to-read text (.log) for humans or structured lines (.ndjson) for hash-chain checks and SIEM tools.
+            <span className="block text-[11px] text-sky-700 font-medium leading-snug">
+              [Pick easy-to-read text (.log) for humans or structured lines (.ndjson) for hash-chain checks and SIEM tools.]
             </span>
           </label>
           <label className="block space-y-1">
@@ -274,8 +274,8 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
               onChange={(e) => update('auditRotationMb', Number(e.target.value))}
               className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
             />
-            <span className="block text-[11px] text-slate-500 leading-snug">
-              Maximum size of a single audit log file before starting a fresh rotated file (used in Rust config).
+            <span className="block text-[11px] text-sky-700 font-medium leading-snug">
+              [Maximum size of a single audit log file before starting a fresh rotated file (used in Rust config).]
             </span>
           </label>
           <label className="block space-y-1">
@@ -288,8 +288,8 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
               onChange={(e) => update('auditRetentionDays', Number(e.target.value))}
               className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono tabular-nums"
             />
-            <span className="block text-[11px] text-slate-500 leading-snug">
-              Target number of days to keep historical audit logs before archiving or pruning.
+            <span className="block text-[11px] text-sky-700 font-medium leading-snug">
+              [Target number of days to keep historical audit logs before archiving or pruning.]
             </span>
           </label>
         </div>
@@ -308,7 +308,7 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
             />
             <span>
               <span className="font-medium text-slate-900">Mask PII inside audit logs</span>
-              <span className="block text-[12px] text-slate-500">Redacts emails, tax IDs, and card-like digits before writing to disk.</span>
+              <span className="block text-[11.5px] text-sky-700 font-medium">[Redacts emails, tax IDs, and card-like digits before writing to disk.]</span>
             </span>
           </label>
           <label className="flex items-start gap-2.5 cursor-pointer">
@@ -320,7 +320,7 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
             />
             <span>
               <span className="font-medium text-slate-900">Strict mode (abort on first cast error)</span>
-              <span className="block text-[12px] text-slate-500">Overrides per-column coercion policy during enforcement.</span>
+              <span className="block text-[11.5px] text-sky-700 font-medium">[Overrides per-column coercion policy during enforcement.]</span>
             </span>
           </label>
           <label className="flex items-start gap-2.5 cursor-pointer">
@@ -332,7 +332,7 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
             />
             <span>
               <span className="font-medium text-slate-900">Read-only source lock</span>
-              <span className="block text-[12px] text-slate-500">Prevents overwriting the original input file under any circumstance.</span>
+              <span className="block text-[11.5px] text-sky-700 font-medium">[Prevents overwriting the original input file under any circumstance.]</span>
             </span>
           </label>
           <label className="flex items-start gap-2.5 cursor-pointer">
@@ -344,7 +344,7 @@ export const ConfigForm: React.FC<ConfigFormProps> = ({ config, onSaveConfig }) 
             />
             <span>
               <span className="font-medium text-slate-900">Write manifest &amp; SHA-256 sidecar</span>
-              <span className="block text-[12px] text-slate-500">Produces verifiable lineage metadata alongside cleaned exports.</span>
+              <span className="block text-[11.5px] text-sky-700 font-medium">[Produces verifiable lineage metadata alongside cleaned exports.]</span>
             </span>
           </label>
         </div>

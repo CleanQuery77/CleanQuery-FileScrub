@@ -927,6 +927,7 @@ impl HashChainAuditSink {
                 }
             };
             let _ = writeln!(file, "{line}");
+            let _ = file.flush();
         }
     }
 }

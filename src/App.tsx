@@ -210,6 +210,11 @@ export default function App() {
     setCastDirtySinceApply(false);
     setCachedTransform(null);
 
+    const filePathLabel =
+      (params.blob as File & { webkitRelativePath?: string }).webkitRelativePath?.trim() ||
+      (params.sourceLabel === 'Generated Test Dataset' ? 'Generated in memory' : 'Browser selected file');
+    audit.setActiveFile(params.fileName, filePathLabel);
+
     const skipped = params.skippedFiles ?? [];
     if (skipped.length > 0) {
       ingestAudit.warn(
@@ -217,11 +222,6 @@ export default function App() {
         'E-ING-010'
       );
     }
-
-    const filePathLabel =
-      (params.blob as File & { webkitRelativePath?: string }).webkitRelativePath?.trim() ||
-      (params.sourceLabel === 'Generated Test Dataset' ? 'Generated in memory' : 'Browser selected file');
-    audit.setActiveFile(params.fileName, filePathLabel);
 
     const maxAllowedBytes = config.maxFileSizeMb * 1024 * 1024;
     if (params.blob.size > maxAllowedBytes) {
@@ -703,6 +703,7 @@ export default function App() {
 
   const handleCancelIngest = () => {
     cancelSignalRef.current.cancelled = true;
+    audit.forForm('IngestEngine').warn('User requested cancellation of active ingestion.', 'E-ING-099');
   };
 
   const handleRunPkCheck = () => {
@@ -1281,6 +1282,13 @@ export default function App() {
                     No form is open. Select a form from the top MDI menus (File, Validation, Output, Governance, About).
                   </span>
                 </div>
+                <div className="absolute bottom-4 right-4 w-14 h-14 rounded-md bg-white border-2 border-[#047857] p-1 shadow-xl flex items-center justify-center">
+                  <img
+                    src="/assets/aistudio/01_CleanQuery_Square_Vertical_Logo_300x300_f28bec0c.png"
+                    alt="CleanQuery Square Branding"
+                    className="w-full h-full object-contain"
+                  />
+                </div>
               </div>
             ) : (
               (Object.values(windows) as MdiWindowState[]).map((win) => (
@@ -1329,24 +1337,18 @@ export default function App() {
             {topView === 'formats' && <FormatsView />}
             {topView === 'stack' && <StackAndRisksView />}
           </div>
-          <footer className="h-9 px-4 bg-white border-t border-emerald-200 flex items-center justify-between gap-3 shrink-0">
+          <footer className="h-12 px-4 bg-white border-t border-emerald-200 flex items-center justify-between gap-3 shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <img
                 src="/assets/aistudio/02_CleanQuery_LinkedIn_Profile_Logo_Square_300x300_bf7f0cbb.png"
                 alt="CleanQuery"
-                className="w-5 h-5 object-contain rounded-sm bg-white border border-slate-200 shrink-0"
+                className="w-6 h-6 object-contain rounded-sm bg-white border border-slate-200 shrink-0"
               />
               <span className="text-[11.5px] font-semibold text-[#065f46]">CleanQuery-FileScrub</span>
               <span className="text-[11px] text-slate-400">·</span>
               <span className="text-[11px] text-slate-500">Clean Data. Clear Answers.</span>
             </div>
             <div className="flex items-center gap-3 shrink-0">
-              <img
-                src="/assets/aistudio/07_CleanQuery_Icon_Only_Wide_Banner_1584x396_698cae6f.png"
-                alt=""
-                aria-hidden="true"
-                className="hidden md:block h-5 w-auto object-contain rounded-[2px] opacity-85"
-              />
               <a
                 href="https://www.linkedin.com/company/cleanquery/"
                 target="_blank"
@@ -1355,6 +1357,13 @@ export default function App() {
               >
                 LinkedIn
               </a>
+              <div className="w-9 h-9 rounded bg-white border border-[#047857]/60 p-0.5 shrink-0 flex items-center justify-center shadow-xs">
+                <img
+                  src="/assets/aistudio/01_CleanQuery_Square_Vertical_Logo_300x300_f28bec0c.png"
+                  alt="CleanQuery Square Branding"
+                  className="w-full h-full object-contain"
+                />
+              </div>
             </div>
           </footer>
         </main>

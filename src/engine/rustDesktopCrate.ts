@@ -258,8 +258,13 @@ enum IngestWorkerMsg {
         pk_result: Option<PkCheckResult>,
         rule_results: Vec<RuleCheckResult>,
     },
-    Cancelled,
-    Error(String),
+    Cancelled {
+        path: PathBuf,
+    },
+    Error {
+        path: PathBuf,
+        message: String,
+    },
 }
 
 enum CastWorkerMsg {
@@ -469,19 +474,29 @@ impl CleanQueryApp {
             .pick_file()
         {
             self.start_ingest_file(path, ctx);
+        } else {
+            FormAudit::new(self.audit_sink.clone(), "IngestEngine")
+                .info("File open dialog cancelled by user (no file selected).");
         }
     }
 
     fn load_sample_file(&mut self, ctx: egui::Context) {
         if !self.is_template_ready() {
-            self.ingest_status = "Please choose a Rule Template option in Step 1 first.".to_string();
+            let msg = "Please choose a Rule Template option in Step 1 first.".to_string();
+            self.ingest_status = msg.clone();
+            FormAudit::new(self.audit_sink.clone(), "IngestEngine")
+                .warn(ErrorCode::TemplateInvalid, msg);
             return;
         }
         let sample = PathBuf::from("sample_data/orders_sample.csv");
         if sample.exists() {
             self.start_ingest_file(sample, ctx);
         } else {
-            self.ingest_status = "sample_data/orders_sample.csv not found in working directory.".to_string();
+            let msg = "sample_data/orders_sample.csv not found in working directory.".to_string();
+            self.ingest_status = msg.clone();
+            self.audit_sink.set_active_file(Some("orders_sample.csv".to_string()), Some(sample.display().to_string()));
+            FormAudit::new(self.audit_sink.clone(), "IngestEngine")
+                .warn(ErrorCode::IngestReadFailed, msg);
         }
     }
 
@@ -498,7 +513,10 @@ impl CleanQueryApp {
                 self.sample_gen_notice = Some(msg);
             }
             Err(e) => {
-                self.sample_gen_notice = Some(format!("Sample generation failed: {e}"));
+                let msg = format!("Sample generation failed: {e}");
+                FormAudit::new(self.audit_sink.clone(), "IngestEngine")
+                    .error(ErrorCode::IngestReadFailed, msg.clone());
+                self.sample_gen_notice = Some(msg);
             }
         }
     }
@@ -506,13 +524,68 @@ impl CleanQueryApp {
     fn cancel_ingest(&self) {
         if let Some(flag) = &self.ingest_cancel_flag {
             flag.store(true, Ordering::Relaxed);
+            FormAudit::new(self.audit_sink.clone(), "IngestEngine")
+                .warn(ErrorCode::IngestReadFailed, "User requested cancellation of active ingestion.");
         }
     }
 
     fn start_ingest_file(&mut self, path: PathBuf, ctx: egui::Context) {
+        let file_label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let file_path_str = path.display().to_string();
+
+        // Always update active file context BEFORE any checks, logs, or worker spawn
+        // so failures are attributed to the NEW file instead of a previously loaded file.
+        self.audit_sink
+            .set_active_file(Some(file_label.clone()), Some(file_path_str.clone()));
+
         if let Some(prev) = &self.ingest_cancel_flag {
             prev.store(true, Ordering::Relaxed);
+            FormAudit::new(self.audit_sink.clone(), "IngestEngine")
+                .warn(ErrorCode::IngestReadFailed, format!("Cancelled previous active ingest to start '{file_label}'."));
         }
+
+        let meta_len = match std::fs::metadata(&path) {
+            Ok(m) => m.len(),
+            Err(err) => {
+                let err_msg = format!("Cannot access file '{file_path_str}': {err}");
+                self.ingest_progress = 0.0;
+                self.ingest_progress_info = None;
+                self.ingest_error = Some(err_msg.clone());
+                self.ingest_status = err_msg.clone();
+                self.dataset = None;
+                self.active_path = None;
+                FormAudit::new(self.audit_sink.clone(), "IngestEngine")
+                    .error(ErrorCode::IngestReadFailed, err_msg);
+                return;
+            }
+        };
+
+        let max_bytes = self.config.max_file_size_mb.saturating_mul(1024 * 1024);
+        if meta_len > max_bytes {
+            let err_msg = format!(
+                "File '{file_label}' ({meta_len} bytes) exceeds Max File Size Guard ({} MB) set in Engine Config.",
+                self.config.max_file_size_mb
+            );
+            self.ingest_progress = 0.0;
+            self.ingest_progress_info = None;
+            self.ingest_error = Some(err_msg.clone());
+            self.ingest_status = err_msg.clone();
+            self.dataset = None;
+            self.active_path = None;
+            FormAudit::new(self.audit_sink.clone(), "IngestEngine")
+                .error(ErrorCode::CfgFileTooLarge, err_msg);
+            return;
+        }
+
+        FormAudit::new(self.audit_sink.clone(), "IngestEngine").info(format!(
+            "Starting streaming ingest for '{file_label}' ({meta_len} bytes, RAM cap {} MB, max file {} MB).",
+            self.config.max_ram_mb, self.config.max_file_size_mb
+        ));
+
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel_flag.clone();
         let (tx, rx) = mpsc::channel();
@@ -520,12 +593,6 @@ impl CleanQueryApp {
         self.ingest_rx = Some(rx);
         self.ingest_error = None;
         self.ingest_progress = 0.01;
-        let file_label = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file")
-            .to_string();
-        let meta_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         self.ingest_status = format!("Starting streaming ingest for '{file_label}'...");
         self.ingest_progress_info = Some(IngestProgressUpdate {
             stage: "Stage 1/4 - Initializing Streaming Reader".to_string(),
@@ -551,7 +618,7 @@ impl CleanQueryApp {
             }) {
                 Ok(ds) => {
                     if worker_cancel.load(Ordering::Relaxed) {
-                        let _ = tx.send(IngestWorkerMsg::Cancelled);
+                        let _ = tx.send(IngestWorkerMsg::Cancelled { path });
                         ctx.request_repaint();
                         return;
                     }
@@ -602,9 +669,9 @@ impl CleanQueryApp {
                 }
                 Err(e) => {
                     if worker_cancel.load(Ordering::Relaxed) || e.to_string().contains("cancelled") {
-                        let _ = tx.send(IngestWorkerMsg::Cancelled);
+                        let _ = tx.send(IngestWorkerMsg::Cancelled { path });
                     } else {
-                        let _ = tx.send(IngestWorkerMsg::Error(e.to_string()));
+                        let _ = tx.send(IngestWorkerMsg::Error { path, message: e.to_string() });
                     }
                     ctx.request_repaint();
                 }
@@ -2644,6 +2711,7 @@ impl CleanQueryApp {
                     );
                 });
 
+            let note_color = Color32::from_rgb(3, 105, 161);
             ui.add_space(16.0);
             ui.label(RichText::new("02. Memory, File Limits & Throttling").strong().color(EMERALD_DARK).size(fs + 2.0));
             ui.horizontal_wrapped(|ui| {
@@ -2653,8 +2721,8 @@ impl CleanQueryApp {
                 ui.add(egui::DragValue::new(&mut self.config_draft.max_file_size_mb).range(10..=5120));
             });
             ui.label(
-                RichText::new("Max RAM: Soft memory budget recorded for large files and future spill planning. Max File: Files larger than this limit are stopped before loading.")
-                    .color(SLATE_MUTED)
+                RichText::new("[Max RAM: Soft memory budget recorded for large files and future spill planning. Max File: Files larger than this limit are stopped before loading.]")
+                    .color(note_color)
                     .size((fs - 2.0).max(11.0)),
             );
             ui.add_space(6.0);
@@ -2665,42 +2733,42 @@ impl CleanQueryApp {
                 ui.add(egui::DragValue::new(&mut self.config_draft.yield_ms).range(0..=500));
             });
             ui.label(
-                RichText::new("Worker Threads: Background processing concurrency limit. Yield (ms): Short pause between batches so the window stays responsive.")
-                    .color(SLATE_MUTED)
+                RichText::new("[Worker Threads: Background processing concurrency limit. Yield (ms): Short pause between batches so the window stays responsive.]")
+                    .color(note_color)
                     .size((fs - 2.0).max(11.0)),
             );
 
             ui.add_space(14.0);
             ui.label(RichText::new("03. Directories & Audit Format").strong().color(EMERALD_DARK).size(fs + 2.0));
             ui.horizontal(|ui| { ui.label("Templates Dir: "); ui.add(egui::TextEdit::singleline(&mut self.config_draft.templates_dir).desired_width(340.0)); });
-            ui.label(RichText::new("Folder where saved rule templates (.json) are stored and reloaded when you click Save & Apply.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
+            ui.label(RichText::new("[Folder where saved rule templates (.json) are stored and reloaded when you click Save & Apply.]").color(note_color).size((fs - 2.0).max(11.0)));
             ui.add_space(4.0);
             ui.horizontal(|ui| { ui.label("Audit Dir:     "); ui.add(egui::TextEdit::singleline(&mut self.config_draft.audit_dir).desired_width(340.0)); });
-            ui.label(RichText::new("Folder where the tamper-evident audit log (cleanquery_filescrub_audit.ndjson or .log) is written.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
+            ui.label(RichText::new("[Folder where the tamper-evident audit log (cleanquery_filescrub_audit.ndjson or .log) is written.]").color(note_color).size((fs - 2.0).max(11.0)));
             ui.add_space(4.0);
             ui.horizontal(|ui| { ui.label("Spill Dir:     "); ui.add(egui::TextEdit::singleline(&mut self.config_draft.spill_dir).desired_width(340.0)); });
-            ui.label(RichText::new("Reserved scratch folder for future disk spillover when datasets exceed Max RAM. Validated & saved in config today; nothing is written here during normal runs.").color(AMBER_TEXT).size((fs - 2.0).max(11.0)));
+            ui.label(RichText::new("[Reserved scratch folder for future disk spillover when datasets exceed Max RAM. Validated & saved in config today; nothing is written here during normal runs.]").color(AMBER_TEXT).size((fs - 2.0).max(11.0)));
             ui.add_space(4.0);
             ui.horizontal(|ui| { ui.label("Quarantine Dir:"); ui.add(egui::TextEdit::singleline(&mut self.config_draft.quarantine_dir).desired_width(340.0)); });
-            ui.label(RichText::new("Folder used when writing rejected, duplicate, or bad-row quarantine CSV files alongside exports.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
+            ui.label(RichText::new("[Folder used when writing rejected, duplicate, or bad-row quarantine CSV files alongside exports.]").color(note_color).size((fs - 2.0).max(11.0)));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("Audit Format:");
                 ui.selectable_value(&mut self.config_draft.audit_format, AuditFormat::Ndjson, "NDJSON");
                 ui.selectable_value(&mut self.config_draft.audit_format, AuditFormat::Readable, "Readable .log");
             });
-            ui.label(RichText::new("NDJSON enables machine-readable SHA-256 hash chain verification; Readable .log writes plain human-readable text lines.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
+            ui.label(RichText::new("[NDJSON enables machine-readable SHA-256 hash chain verification; Readable .log writes plain human-readable text lines.]").color(note_color).size((fs - 2.0).max(11.0)));
 
             ui.add_space(14.0);
             ui.label(RichText::new("04. Enforcement Policies").strong().color(EMERALD_DARK).size(fs + 2.0));
             ui.checkbox(&mut self.config_draft.audit_mask_pii, "Mask PII inside audit logs");
-            ui.label(RichText::new("Automatically hides emails, SSNs, and card numbers inside audit log messages.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
+            ui.label(RichText::new("[Automatically hides emails, SSNs, and card numbers inside audit log messages.]").color(note_color).size((fs - 2.0).max(11.0)));
             ui.checkbox(&mut self.config_draft.strict_mode, "Strict mode (abort on first cast error)");
-            ui.label(RichText::new("Stops processing immediately when any type-casting error occurs instead of quarantining rows.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
+            ui.label(RichText::new("[Stops processing immediately when any type-casting error occurs instead of quarantining rows.]").color(note_color).size((fs - 2.0).max(11.0)));
             ui.checkbox(&mut self.config_draft.read_only_source, "Read-only source lock");
-            ui.label(RichText::new("Guarantees original input files are opened read-only and never overwritten.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
+            ui.label(RichText::new("[Guarantees original input files are opened read-only and never overwritten.]").color(note_color).size((fs - 2.0).max(11.0)));
             ui.checkbox(&mut self.config_draft.export_checksum_sidecar, "Write .manifest.json checksum sidecar");
-            ui.label(RichText::new("Creates a small JSON receipt with file hashes and row counts beside every exported file.").color(SLATE_MUTED).size((fs - 2.0).max(11.0)));
+            ui.label(RichText::new("[Creates a small JSON receipt with file hashes and row counts beside every exported file.]").color(note_color).size((fs - 2.0).max(11.0)));
 
             ui.add_space(16.0);
             if ui.add(primary_button("Save & Apply Config", scale)).clicked() {
@@ -2801,10 +2869,10 @@ impl CleanQueryApp {
     fn render_about_us_body(&self, ui: &mut egui::Ui) {
         let fs = self.config.ui_font_size;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if let Some(tex) = &self.branding.mdi_bg {
+            if let Some(tex) = &self.branding.banner {
                 let avail_w = ui.available_width().min(980.0);
                 let aspect = (tex.size_vec2().x / tex.size_vec2().y.max(1.0)).max(0.1);
-                let max_h = 300.0;
+                let max_h = 180.0;
                 let draw_w = if avail_w / aspect > max_h { max_h * aspect } else { avail_w };
                 let draw_h = draw_w / aspect;
                 egui::Frame::none()
@@ -3003,107 +3071,127 @@ impl CleanQueryApp {
     }
 
     fn render_about_help_body(&self, ui: &mut egui::Ui) {
-        let fs = self.config.ui_font_size;
-        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            ui.label(RichText::new("Screen Help Guide").strong().size(fs + 6.0).color(EMERALD_PRIMARY));
-            ui.label(RichText::new("Grouped by parent menu—one big box per menu containing simple reference tables for every screen.").color(SLATE_MUTED));
-            ui.add_space(12.0);
+        let fs = (self.config.ui_font_size - 2.0).clamp(11.0, 13.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Screen Help Guide").strong().size(fs + 4.0).color(EMERALD_PRIMARY));
+            ui.label(RichText::new("— All parent menus in a single-screen view").color(SLATE_MUTED).size(fs));
+        });
+        ui.add_space(6.0);
 
-            let groups: &[(&str, &str, &[(&str, &str, &[(&str, &str, &str)])])] = &[
-                (
-                    "File Menu",
-                    "Start here to choose a template, open a file safely, and review its health and profile.",
-                    &[
-                        ("help_ingest", "Ingest & Queue", &[
-                            ("Use Existing / Create New / No Template", "Choose whether to reuse saved rules, save new ones, or do a quick one-time run.", "Pick a mode first to unlock file loading."),
-                            ("Open File / Progress Bar", "Loads your dataset safely in chunks with bold live progress and SHA-256.", "Wait for 100% before moving to Validation."),
-                        ]),
-                        ("help_health", "File Health Check", &[
-                            ("Encoding, Structure & PII Checks", "Checks file health, ragged rows, duplicate headers, and sensitive PII fields.", "Fix any FAIL status before exporting."),
-                        ]),
-                        ("help_summary", "File Summary & Column Profile", &[
-                            ("Column Profile & Sample Rows", "Shows detected types, blanks, unique counts, min/max values, and real rows.", "Spot messy data before setting cast rules."),
-                        ]),
-                    ],
-                ),
-                (
-                    "Validation Menu",
-                    "Check duplicates, enforce custom rules, rename columns, fill blanks, and format types.",
-                    &[
-                        ("help_pk", "Primary Key & Custom Checks", &[
-                            ("Step 1 — Select Primary Key", "Pick column(s) that uniquely identify each row.", "Live warning appears automatically if duplicates exist."),
-                            ("Step 2 — Deduplication Policy", "Choose keep first, keep last, quarantine all, or report only.", "Resolves duplicate keys cleanly on export."),
-                            ("Custom Validation Rules", "Add Not Null, Regex, Range, Enum, Length, Conditional, or Compare rules.", "Click Run Rules for pass/fail counts."),
-                        ]),
-                        ("help_schema", "Schema & Type Casting", &[
-                            ("Column Name Button (Click to Edit)", "Opens rename, default value, formatting, and preview options.", "Solid green highlight marks the selected column."),
-                            ("Rename Column to", "Changes column header in your template and all exported files.", "Click Reset to restore original name."),
-                            ("Fill Blanks & Apply Rules", "Fills blanks with type-checked defaults and runs chunked casting with ETA.", "Click Apply Rules to Data to cache results."),
-                        ]),
-                    ],
-                ),
-                (
-                    "Output Menu",
-                    "Export cleaned deliverables safely and generate audit-ready run reports.",
-                    &[
-                        ("help_export", "Export Cleaned File", &[
-                            ("Format Selector & Export", "Saves clean output (renamed headers, auto-split Excel), quarantine CSV, and manifest.", "Original source files are never changed."),
-                        ]),
-                        ("help_report", "Overall Run Report", &[
-                            ("Run Scorecard & Download", "Summarizes hashes, checks, duplicates, approvals, and deliverables.", "Attach with exports for compliance proof."),
-                        ]),
-                    ],
-                ),
-                (
-                    "Governance Menu",
-                    "Inspect tamper-evident history and tune engine folders, limits, and display scale.",
-                    &[
-                        ("help_audit", "Audit Log Viewer", &[
-                            ("Logs, File Name/Path & Verify Chain", "Displays masked history with file name/path columns and verifies SHA-256 chain integrity.", "Filter by filename to compare test runs."),
-                        ]),
-                        ("help_config", "Engine Config", &[
-                            ("Memory, Directories & Policies", "Sets RAM cap, max file size, threads, Templates Dir, Audit/Spill/Quarantine Dir, and UI scale.", "Templates Dir is reloaded automatically on save."),
-                        ]),
-                    ],
-                ),
-            ];
+        let left_groups: &[(&str, Color32, Color32, &[(&str, &str, &[(&str, &str)])])] = &[
+            (
+                "File Menu",
+                Color32::from_rgb(4, 120, 87),
+                Color32::from_rgb(236, 253, 245),
+                &[
+                    ("help_ingest", "Ingest & Queue", &[
+                        ("Template Mode", "Reuse saved rules, save new rules, or run one-time."),
+                        ("Open File / Progress", "Loads safely in chunks with live progress & SHA-256."),
+                    ]),
+                    ("help_health", "File Health Check", &[
+                        ("Encoding & PII", "Flags BOM/encoding, ragged rows, duplicates & PII."),
+                    ]),
+                    ("help_summary", "File Summary & Column Profile", &[
+                        ("Profile & Sample", "Shows detected types, blanks, unique counts & sample rows."),
+                    ]),
+                ],
+            ),
+            (
+                "Output Menu",
+                Color32::from_rgb(180, 83, 9),
+                Color32::from_rgb(255, 251, 235),
+                &[
+                    ("help_export", "Export Cleaned File", &[
+                        ("Format & Export", "Saves clean output (auto-split Excel), quarantine CSV & manifest."),
+                    ]),
+                    ("help_report", "Overall Run Report", &[
+                        ("Scorecard & Save", "Summarizes hashes, checks, duplicates & deliverables."),
+                    ]),
+                ],
+            ),
+        ];
 
-            for (menu_title, menu_desc, tables) in groups {
-                egui::Frame::none()
-                    .fill(Color32::from_rgb(240, 253, 244))
-                    .stroke(Stroke::new(2.0, EMERALD_PRIMARY))
-                    .rounding(Rounding::same(8.0))
-                    .inner_margin(egui::Margin::same(14.0))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(*menu_title).strong().color(EMERALD_PRIMARY).size(fs + 4.0));
-                        ui.label(RichText::new(*menu_desc).color(SLATE_MUTED));
-                        ui.add_space(10.0);
-                        for (id, title, rows) in *tables {
-                            egui::Frame::none()
-                                .fill(Color32::WHITE)
-                                .stroke(Stroke::new(1.0, EMERALD_LIGHT_BORDER))
-                                .rounding(Rounding::same(5.0))
-                                .inner_margin(egui::Margin::same(10.0))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(*title).strong().color(EMERALD_DARK).size(fs + 1.0));
-                                    ui.add_space(4.0);
-                                    egui::Grid::new(*id).striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
-                                        ui.label(RichText::new("Menu Item / Option").strong().color(SLATE_TEXT));
-                                        ui.label(RichText::new("What It Does (Simple Words)").strong().color(SLATE_TEXT));
-                                        ui.label(RichText::new("Tip").strong().color(SLATE_TEXT));
-                                        ui.end_row();
-                                        for (item, desc, tip) in *rows {
-                                            ui.label(RichText::new(*item).strong());
-                                            ui.label(*desc);
-                                            ui.label(RichText::new(*tip).color(EMERALD_DARK));
-                                            ui.end_row();
-                                        }
+        let right_groups: &[(&str, Color32, Color32, &[(&str, &str, &[(&str, &str)])])] = &[
+            (
+                "Validation Menu",
+                Color32::from_rgb(3, 105, 161),
+                Color32::from_rgb(240, 249, 255),
+                &[
+                    ("help_pk", "Primary Key & Custom Checks", &[
+                        ("Step 1 — Select PK", "Pick unique row column(s); warns live on duplicates."),
+                        ("Step 2 — Dedup Policy", "Keep first, keep last, quarantine all, or keep all."),
+                        ("Custom Rules", "Not Null, Regex, Range, Enum, Length, Conditional, Compare."),
+                    ]),
+                    ("help_schema", "Schema & Type Casting", &[
+                        ("Column Button", "Click column name to edit rename, defaults & format."),
+                        ("Rename Column to", "Updates header in template & all exported files."),
+                        ("Apply Rules", "Runs chunked casting & caches results for fast export."),
+                    ]),
+                ],
+            ),
+            (
+                "Governance Menu",
+                Color32::from_rgb(67, 56, 202),
+                Color32::from_rgb(238, 242, 255),
+                &[
+                    ("help_audit", "Audit Log Viewer", &[
+                        ("Logs & Verify", "Masked history with File Name/Path & SHA-256 chain check."),
+                    ]),
+                    ("help_config", "Engine Config", &[
+                        ("Limits & Folders", "RAM cap, max file MB, Templates/Audit/Spill/Quarantine Dir & UI scale."),
+                    ]),
+                ],
+            ),
+        ];
+
+        let draw_group = |ui: &mut egui::Ui, menu_title: &str, hdr_color: Color32, bg_color: Color32, tables: &[(&str, &str, &[(&str, &str)])]| {
+            egui::Frame::none()
+                .fill(bg_color)
+                .stroke(Stroke::new(2.0, hdr_color))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(egui::Margin::same(0.0))
+                .show(ui, |ui| {
+                    egui::Frame::none()
+                        .fill(hdr_color)
+                        .rounding(Rounding { nw: 4.0, ne: 4.0, sw: 0.0, se: 0.0 })
+                        .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(RichText::new(menu_title).strong().color(Color32::WHITE).size(fs + 1.5));
+                        });
+                    egui::Frame::none()
+                        .inner_margin(egui::Margin::same(8.0))
+                        .show(ui, |ui| {
+                            for (id, title, rows) in tables {
+                                egui::Frame::none()
+                                    .fill(Color32::WHITE)
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(203, 213, 225)))
+                                    .rounding(Rounding::same(4.0))
+                                    .inner_margin(egui::Margin::same(6.0))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(RichText::new(*title).strong().color(hdr_color).size(fs));
+                                        egui::Grid::new(*id).striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
+                                            for (item, desc) in *rows {
+                                                ui.label(RichText::new(*item).strong().size((fs - 0.5).max(10.5)));
+                                                ui.label(RichText::new(*desc).size((fs - 0.5).max(10.5)));
+                                                ui.end_row();
+                                            }
+                                        });
                                     });
-                                });
-                            ui.add_space(8.0);
-                        }
-                    });
-                ui.add_space(12.0);
+                                ui.add_space(5.0);
+                            }
+                        });
+                });
+            ui.add_space(8.0);
+        };
+
+        ui.columns(2, |cols| {
+            for (title, hdr, bg, tables) in left_groups {
+                draw_group(&mut cols[0], title, *hdr, *bg, tables);
+            }
+            for (title, hdr, bg, tables) in right_groups {
+                draw_group(&mut cols[1], title, *hdr, *bg, tables);
             }
         });
     }
@@ -3113,8 +3201,9 @@ impl eframe::App for CleanQueryApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut finished_ingest = false;
         let mut completed_ingest: Option<(PathBuf, LoadedDataset, Option<PkCheckResult>, Vec<RuleCheckResult>)> = None;
-        let mut err_ingest: Option<String> = None;
-        let mut cancelled_ingest = false;
+        let mut err_ingest: Option<(PathBuf, String)> = None;
+        let mut cancelled_ingest: Option<PathBuf> = None;
+        let mut disconnected_ingest = false;
         if let Some(rx) = &self.ingest_rx {
             loop {
                 match rx.try_recv() {
@@ -3127,16 +3216,17 @@ impl eframe::App for CleanQueryApp {
                         completed_ingest = Some((path, dataset, pk_result, rule_results));
                         finished_ingest = true;
                     }
-                    Ok(IngestWorkerMsg::Cancelled) => {
-                        cancelled_ingest = true;
+                    Ok(IngestWorkerMsg::Cancelled { path }) => {
+                        cancelled_ingest = Some(path);
                         finished_ingest = true;
                     }
-                    Ok(IngestWorkerMsg::Error(e)) => {
-                        err_ingest = Some(e);
+                    Ok(IngestWorkerMsg::Error { path, message }) => {
+                        err_ingest = Some((path, message));
                         finished_ingest = true;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected_ingest = true;
                         finished_ingest = true;
                         break;
                     }
@@ -3151,14 +3241,18 @@ impl eframe::App for CleanQueryApp {
             self.ingest_cancel_flag = None;
             if let Some((path, ds, pk_result, rule_results)) = completed_ingest {
                 self.apply_loaded_dataset(path, ds, pk_result, rule_results);
-            } else if cancelled_ingest {
+            } else if let Some(path) = cancelled_ingest {
+                let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string();
+                self.audit_sink.set_active_file(Some(fname.clone()), Some(path.display().to_string()));
                 self.ingest_progress = 0.0;
                 self.ingest_progress_info = None;
                 self.ingest_error = None;
-                self.ingest_status = "Ingestion cancelled by operator.".to_string();
+                self.ingest_status = format!("Ingestion cancelled by operator for '{fname}'.");
                 FormAudit::new(self.audit_sink.clone(), "IngestEngine")
-                    .warn(ErrorCode::IngestReadFailed, "Ingestion cancelled by operator.");
-            } else if let Some(e) = err_ingest {
+                    .warn(ErrorCode::IngestReadFailed, self.ingest_status.clone());
+            } else if let Some((path, e)) = err_ingest {
+                let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string();
+                self.audit_sink.set_active_file(Some(fname), Some(path.display().to_string()));
                 let err_msg = format!("File integrity check failed — file not ingested: {e}");
                 self.ingest_progress = 0.0;
                 self.ingest_progress_info = None;
@@ -3177,6 +3271,14 @@ impl eframe::App for CleanQueryApp {
                 self.export_progress = None;
                 self.export_rx = None;
                 self.export_cancel_flag = None;
+                FormAudit::new(self.audit_sink.clone(), "IngestEngine")
+                    .error(ErrorCode::IngestReadFailed, err_msg);
+            } else if disconnected_ingest {
+                let err_msg = "Ingestion worker exited unexpectedly before reporting a result.".to_string();
+                self.ingest_progress = 0.0;
+                self.ingest_progress_info = None;
+                self.ingest_error = Some(err_msg.clone());
+                self.ingest_status = err_msg.clone();
                 FormAudit::new(self.audit_sink.clone(), "IngestEngine")
                     .error(ErrorCode::IngestReadFailed, err_msg);
             }
@@ -3289,7 +3391,7 @@ impl eframe::App for CleanQueryApp {
                         inner_rect.min,
                         Pos2::new(inner_rect.max.x, (inner_rect.min.y + title_h).min(inner_rect.max.y)),
                     );
-                    let footer_h = if inner_rect.height() > 260.0 { 32.0 } else { 0.0 };
+                    let footer_h = if inner_rect.height() > 260.0 { 44.0 } else { 0.0 };
                     let body_rect = Rect::from_min_max(
                         Pos2::new(inner_rect.min.x + 2.0, title_rect.max.y),
                         Pos2::new(inner_rect.max.x - 2.0, (inner_rect.max.y - 2.0 - footer_h).max(title_rect.max.y)),
@@ -3360,7 +3462,7 @@ impl eframe::App for CleanQueryApp {
                         });
                     });
 
-                    // Consistent CleanQuery branding footer strip across every child form
+                    // Consistent CleanQuery branding footer strip with bottom-right square logo
                     if footer_h > 0.0 {
                         painter.rect_filled(
                             footer_rect,
@@ -3376,7 +3478,7 @@ impl eframe::App for CleanQueryApp {
                             ui.set_min_size(footer_inner.size());
                             ui.horizontal_centered(|ui| {
                                 if let Some(tex) = &self.branding.logo_horizontal {
-                                    ui.image((tex.id(), Vec2::new(22.0, 22.0)));
+                                    ui.image((tex.id(), Vec2::new(24.0, 24.0)));
                                 }
                                 ui.label(
                                     RichText::new("CleanQuery-FileScrub · Clean Data. Clear Answers.")
@@ -3385,6 +3487,17 @@ impl eframe::App for CleanQueryApp {
                                         .size((self.config.ui_font_size - 2.0).max(11.0)),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if let Some(tex) = &self.branding.logo_square {
+                                        egui::Frame::none()
+                                            .fill(Color32::WHITE)
+                                            .stroke(Stroke::new(1.0, EMERALD_PRIMARY))
+                                            .rounding(Rounding::same(3.0))
+                                            .inner_margin(egui::Margin::same(2.0))
+                                            .show(ui, |ui| {
+                                                ui.image((tex.id(), Vec2::new(34.0, 34.0)));
+                                            });
+                                    }
+                                    ui.add_space(6.0);
                                     ui.hyperlink_to(
                                         RichText::new("LinkedIn").color(EMERALD_PRIMARY).size((self.config.ui_font_size - 2.0).max(11.0)),
                                         "https://www.linkedin.com/company/cleanquery/",
@@ -3421,6 +3534,21 @@ impl eframe::App for CleanQueryApp {
                                     );
                                 });
                         });
+                    if let Some(tex) = &self.branding.logo_square {
+                        let badge_pos = egui::pos2(mdi_rect.max.x - 76.0, mdi_rect.max.y - 76.0);
+                        egui::Area::new(egui::Id::new("mdi_corner_logo"))
+                            .fixed_pos(badge_pos)
+                            .show(ctx, |ui| {
+                                egui::Frame::none()
+                                    .fill(Color32::WHITE)
+                                    .stroke(Stroke::new(2.0, EMERALD_PRIMARY))
+                                    .rounding(Rounding::same(6.0))
+                                    .inner_margin(egui::Margin::same(4.0))
+                                    .show(ui, |ui| {
+                                        ui.image((tex.id(), Vec2::new(52.0, 52.0)));
+                                    });
+                            });
+                    }
                 }
             });
 

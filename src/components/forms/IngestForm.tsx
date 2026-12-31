@@ -12,6 +12,7 @@ import {
 import { computeChunkSizeBytes, computeRustBatchRows, formatBytes } from '../../engine/config';
 import { downloadTextFile } from '../../engine/fileEngine';
 import { getMemorySnapshot, runPreFlightChecks } from '../../engine/governance';
+import { audit } from '../../engine/audit';
 
 export type IngestTemplateMode = 'unset' | 'none' | 'existing' | 'new';
 
@@ -146,8 +147,11 @@ export const IngestForm: React.FC<IngestFormProps> = ({
       onImportTemplate(imported);
       onChangeTemplateChoice({ ...templateChoice, mode: 'existing', existingTemplateId: imported.id });
       setImportError(null);
+      audit.forForm('RuleTemplates').action(`Imported rule template "${imported.name}" v${imported.version} from "${file.name}".`);
     } catch (err) {
-      setImportError(err instanceof Error ? err.message : 'Invalid template JSON.');
+      const msg = err instanceof Error ? err.message : 'Invalid template JSON.';
+      setImportError(msg);
+      audit.forForm('RuleTemplates').error(`Failed to import template JSON "${file.name}": ${msg}`, 'E-TPL-004');
     }
   };
 
