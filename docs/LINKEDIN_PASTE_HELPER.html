@@ -99,7 +99,7 @@
   </div>
 
   <article class="article-shell" id="articleContent">
-    <h1>Meet Captain Scrub: Why We Built a Local-First, Rust-Powered Data Cleaning Engine (No More Spreadsheet Horror Stories!)</h1>
+    <h1>Meet CleanQuery-FileScrub: Why We Built a Local-First, Rust-Powered Data Cleaning Engine (No More Spreadsheet Horror Stories!)</h1>
 
     <blockquote>
       <p><strong>TL;DR</strong>: Every data team has survived the <em>Friday 4:55 PM Dirty CSV Incident</em>. We built <strong>CleanQuery-FileScrub</strong> — a local-first, zero-upload data scrubbing &amp; audit workbench backed by an <strong>8-crate pure-Rust engine</strong> and a <strong>React/TypeScript interactive workbench</strong> — so your data never leaves your laptop, bad rows never sneak into production, and every single click is locked in a tamper-evident SHA-256 audit chain.</p>
@@ -122,17 +122,17 @@
       <li><strong>Mr. Silent Corruption</strong> — Truncates ZIP archives, swaps encodings, or quietly flips a value during a manual edit. <em>"Nobody will notice until the audit!"</em> Produces unreproducible numbers with zero audit trail.</li>
     </ul>
 
-    <h2>Episode 2: Enter Captain Scrub &amp; The Quality Squad</h2>
+    <h2>Episode 2: Enter CleanQuery-FileScrub &amp; The Quality Squad</h2>
     <p>Instead of writing another throwaway 400-line Python script (that only works on <em>one</em> file until someone changes a column name), we built <strong>CleanQuery-FileScrub</strong> — <em>"Clean Data. Clear Answers."</em></p>
 
     <div class="image-slot" data-linkedin-marker="[INSERT IMAGE HERE: docs/images/comic_hero.jpg]">
       <div class="image-slot-label">Drag &amp; drop into LinkedIn here: <code>docs/images/comic_hero.jpg</code></div>
-      <img src="./images/comic_hero.jpg" alt="Captain Scrub transforming chaotic raw rows into crisp verified cards sealed with SHA-256 padlock" />
+      <img src="./images/comic_hero.jpg" alt="CleanQuery-FileScrub transforming chaotic raw rows into crisp verified cards sealed with SHA-256 padlock" />
     </div>
 
-    <h3>Meet the Heroes</h3>
+    <h3>Meet the Core Modules</h3>
     <ul>
-      <li><strong>Captain Scrub (<code>cleanquery-engine</code>)</strong> — Single-Pass Rust Scrubbing Engine: streams CSV, Excel, Parquet, Avro, ORC, Arrow, JSON, XML, and SQLite with <strong>constant-memory safety</strong>, trims extra spaces, applies defaults, casts types, and routes bad rows cleanly to quarantine.</li>
+      <li><strong>CleanQuery-FileScrub Core (<code>cleanquery-engine</code>)</strong> — Single-Pass Rust Scrubbing Engine: streams CSV, Excel, Parquet, Avro, ORC, Arrow, JSON, XML, and SQLite with <strong>constant-memory safety</strong>, trims extra spaces, applies defaults, casts types, and routes bad rows cleanly to quarantine.</li>
       <li><strong>Inspector Gate (<code>cleanquery-rules</code> + <code>cleanquery-config</code>)</strong> — Pre-Flight Validation &amp; Policy Guard: checks file integrity, locks reusable <strong>Rule Templates</strong>, enforces <code>NOT NULL</code>, <code>REGEX</code>, <code>MIN/MAX</code>, composite Primary Keys, and deduplication policies <em>before</em> a single dirty row escapes.</li>
       <li><strong>Hash-Chain Hound (<code>cleanquery-audit</code>)</strong> — Tamper-Evident Audit Sentinel: logs <strong>every action — good, bad, and ugly</strong> (file opens, integrity errors, column-level renames/defaults/trims, rule hits, grouped rejection reasons, template decisions) into a <strong>SHA-256 hash-chained NDJSON audit log</strong>.</li>
     </ul>
@@ -148,8 +148,8 @@
 |                 |                        |      |   &amp; locks Template Mode                  |
 |                 v                        |      |                 |                        |
 |    Find/Replace -&gt; Silent corruption!    |      |                 v                        |
-|    (Dates swapped, zeros vanished)       |      |   Captain Scrub profiles columns, runs   |
-|                 |                        |      |   PK/dedup &amp; validation rules, casts     |
+|    (Dates swapped, zeros vanished)       |      |  CleanQuery-FileScrub profiles &amp; cleans  |
+|                 |                        |      |   PK/dedup, validation &amp; type casting    |
 |                 v                        |      |                 |                        |
 |     Upload to random "free online tool"  |      |        +--------+--------+               |
 |     (Security team fainted!)             |      |        v                 v               |
@@ -178,13 +178,13 @@
       <img src="./images/architecture_infographic.jpg" alt="Four-stage flat infographic: Data Sources to Shield Gate to Single-Pass Rust Engine to Outputs" />
     </div>
 
-    <h2>Episode 3: How Captain Scrub Defeated Excel's Hidden <code>45292</code> Date Trap (And Parquet, Avro &amp; SQLite Too!)</h2>
+    <h2>Episode 3: How CleanQuery-FileScrub Defeated Excel's Hidden <code>45292</code> Date Trap (And Parquet, Avro &amp; SQLite Too!)</h2>
     <p>Ever imported an <code>.xlsx</code> spreadsheet into a pipeline and wondered why <code>2024-01-01</code> suddenly became <strong><code>45292</code></strong> (or <code>45292.5</code> for noon)?</p>
     <p>Welcome to the Format Goblin's favorite prank: <strong>spreadsheets and binary analytics formats rarely store dates as text strings under the hood.</strong> They store integers, floats, epoch offsets, or Julian Day numbers — and if an engine blindly calls <code>.to_string()</code>, teams get cryptic numbers instead of dates.</p>
 
     <div class="image-slot" data-linkedin-marker="[INSERT IMAGE HERE: docs/images/comic_date_decoder.jpg]">
       <div class="image-slot-label">Drag &amp; drop into LinkedIn here: <code>docs/images/comic_date_decoder.jpg</code></div>
-      <img src="./images/comic_date_decoder.jpg" alt="Format Goblin hurling raw Excel serials and binary timestamps while Captain Scrub decodes them into clean custom-formatted dates" />
+      <img src="./images/comic_date_decoder.jpg" alt="Format Goblin hurling raw Excel serials and binary timestamps while CleanQuery-FileScrub decodes them into clean custom-formatted dates" />
     </div>
 
     <h3>What Was Actually Happening Under the Hood (Across 6 Formats!)</h3>
@@ -396,7 +396,7 @@
 
     <h3>Drop a Comment!</h3>
     <ul>
-      <li>Which <strong>file format</strong> or <strong>validation rule</strong> should Captain Scrub tackle next?</li>
+      <li>Which <strong>file format</strong> or <strong>validation rule</strong> should <strong>CleanQuery-FileScrub</strong> tackle next?</li>
       <li>Would your team prefer a <strong>portable no-install zip</strong> alongside the <code>.exe</code>/<code>.msi</code>/<code>.dmg</code>?</li>
       <li>What's the <strong>wildest dirty-data bug</strong> your team has ever caught before it hit production?</li>
     </ul>

@@ -1,4 +1,4 @@
-# Meet Captain Scrub: Why We Built a Local-First, Rust-Powered Data Cleaning Engine (No More Spreadsheet Horror Stories!)
+# Meet CleanQuery-FileScrub: Why We Built a Local-First, Rust-Powered Data Cleaning Engine (No More Spreadsheet Horror Stories!)
 
 > **TL;DR**: Every data team has survived the *Friday 4:55 PM Dirty CSV Incident*. We built **CleanQuery-FileScrub** — a local-first, zero-upload data scrubbing & audit workbench backed by an **8-crate pure-Rust engine** and a **React/TypeScript interactive workbench** — so your data never leaves your laptop, bad rows never sneak into production, and every single click is locked in a tamper-evident SHA-256 audit chain.
 
@@ -23,17 +23,17 @@ You open it expecting tidy rows. Instead, **The Dirty Data Villains** jump strai
 
 ---
 
-## Episode 2: Enter Captain Scrub & The Quality Squad
+## Episode 2: Enter CleanQuery-FileScrub & The Quality Squad
 
 Instead of writing another throwaway 400-line Python script (that only works on *one* file until someone changes a column name), we built **CleanQuery-FileScrub** — *"Clean Data. Clear Answers."*
 
-![Captain Scrub transforming chaotic raw rows into crisp verified cards sealed with a golden SHA-256 padlock](./images/comic_hero.jpg)
+![CleanQuery-FileScrub transforming chaotic raw rows into crisp verified cards sealed with a golden SHA-256 padlock](./images/comic_hero.jpg)
 
-### Meet the Heroes
+### Meet the Core Modules
 
-| Hero | Role in CleanQuery-FileScrub | Superpower |
+| Module | Role in CleanQuery-FileScrub | Superpower |
 |---|---|---|
-| **Captain Scrub** (`cleanquery-engine`) | Single-Pass Rust Scrubbing Engine | Streams CSV, Excel, Parquet, Avro, ORC, Arrow, JSON, XML, and SQLite with **constant-memory safety**, trims extra spaces, applies defaults, casts types, and routes bad rows cleanly to quarantine |
+| **CleanQuery-FileScrub Core** (`cleanquery-engine`) | Single-Pass Rust Scrubbing Engine | Streams CSV, Excel, Parquet, Avro, ORC, Arrow, JSON, XML, and SQLite with **constant-memory safety**, trims extra spaces, applies defaults, casts types, and routes bad rows cleanly to quarantine |
 | **Inspector Gate** (`cleanquery-rules` + `cleanquery-config`) | Pre-Flight Validation & Policy Guard | Checks file integrity, locks reusable **Rule Templates**, enforces `NOT NULL`, `REGEX`, `MIN/MAX`, composite Primary Keys, and deduplication policies *before* a single dirty row escapes |
 | **Hash-Chain Hound** (`cleanquery-audit`) | Tamper-Evident Audit Sentinel | Logs **every action — good, bad, and ugly** (file opens, integrity errors, column-level renames/defaults/trims, rule hits, grouped rejection reasons, template decisions) into a **SHA-256 hash-chained NDJSON audit log** |
 
@@ -50,8 +50,8 @@ Instead of writing another throwaway 400-line Python script (that only works on 
 |                 |                        |      |   & locks Template Mode                  |
 |                 v                        |      |                 |                        |
 |    Find/Replace -> Silent corruption!    |      |                 v                        |
-|    (Dates swapped, zeros vanished)       |      |   Captain Scrub profiles columns, runs   |
-|                 |                        |      |   PK/dedup & validation rules, casts     |
+|    (Dates swapped, zeros vanished)       |      |  CleanQuery-FileScrub profiles & cleans  |
+|                 |                        |      |   PK/dedup, validation & type casting    |
 |                 v                        |      |                 |                        |
 |     Upload to random "free online tool"  |      |        +--------+--------+               |
 |     (Security team fainted!)             |      |        v                 v               |
@@ -82,19 +82,19 @@ CleanQuery-FileScrub is a **local-first desktop & browser workbench** organized 
 
 ---
 
-## Episode 3: How Captain Scrub Defeated Excel's Hidden `45292` Date Trap (And Parquet, Avro & SQLite Too!)
+## Episode 3: How CleanQuery-FileScrub Defeated Excel's Hidden `45292` Date Trap (And Parquet, Avro & SQLite Too!)
 
 Ever imported an `.xlsx` spreadsheet into a pipeline and wondered why `2024-01-01` suddenly became **`45292`** (or `45292.5` for noon)?
 
 Welcome to the Format Goblin's favorite prank: **spreadsheets and binary analytics formats rarely store dates as text strings under the hood.** They store integers, floats, epoch offsets, or Julian Day numbers — and if your engine blindly calls `.to_string()`, you get cryptic numbers instead of dates!
 
-![Format Goblin hurling raw Excel serials and binary timestamps while Captain Scrub decodes them into clean custom-formatted dates](./images/comic_date_decoder.jpg)
+![Format Goblin hurling raw Excel serials and binary timestamps while CleanQuery-FileScrub decodes them into clean custom-formatted dates](./images/comic_date_decoder.jpg)
 
 ### What Was Actually Happening Under the Hood (Across 6 Formats!)
 
 While fixing Excel serial dates, our engineering team audited **every format CleanQuery-FileScrub supports** and closed the same family of silent date/time traps across both the **Web Workbench** and the **8-crate Rust engine**:
 
-| Source Format | The Hidden Villain Trick | How Captain Scrub Fixes It Now |
+| Source Format | The Hidden Villain Trick | How CleanQuery-FileScrub Fixes It Now |
 |---|---|---|
 | **Excel (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`)** | Stores dates as floating-point serial days since **`1900`** (with the infamous Lotus 1-2-3 fake `1900-02-29` leap-day bug!) or legacy Mac **`1904`**, plus pure `< 1.0` time fractions | `cleanquery-formats` converts `calamine 0.27` `Data::DateTime` serials via `dt.as_f64()` + `chrono::NaiveDate`, *and* lets users toggle **`1900` vs. `1904` Excel Serial Epoch** even when numbers arrive untagged (e.g., CSV exports of raw Excel serials)! |
 | **Apache Parquet** | Binary columns store `Field::Date` (days since 1970-01-01), `TimestampMillis`, and `TimestampMicros` | Explicitly decoded in `parquet_io.rs` into exact calendar dates & timestamps instead of raw unit integers |
@@ -334,7 +334,7 @@ We built CleanQuery-FileScrub to end spreadsheet nightmares and make trustworthy
 > 4. Mr. Silent Corruption (mystery edits & zero audit trail)
 
 ### Drop a Comment!
-- Which **file format** or **validation rule** should Captain Scrub tackle next?
+- Which **file format** or **validation rule** should **CleanQuery-FileScrub** tackle next?
 - Would your team prefer a **portable no-install zip** alongside the `.exe`/`.msi`/`.dmg`?
 - What's the **wildest dirty-data bug** your team has ever caught before it hit production?
 
