@@ -2344,7 +2344,7 @@ impl CleanQueryApp {
                                 let old_lbl = if prev_rename.is_empty() { "(empty)" } else { &prev_rename };
                                 let new_lbl = if rule.rename_to.is_empty() { "(empty)" } else { &rule.rename_to };
                                 audit_msgs.push(format!(
-                                    "Column '{}': rename_to: \"{}\" -> \"{}\"{tpl_tag}",
+                                    "Column '{}': rename_to: \\"{}\\" -> \\"{}\\"{tpl_tag}",
                                     rule.column, old_lbl, new_lbl
                                 ));
                                 dirty = true;
@@ -2353,7 +2353,7 @@ impl CleanQueryApp {
                                 let old_lbl = rule.rename_to.clone();
                                 rule.rename_to.clear();
                                 audit_msgs.push(format!(
-                                    "Column '{}': rename_to reset: \"{}\" -> \"(empty)\"{tpl_tag}",
+                                    "Column '{}': rename_to reset: \\"{}\\" -> \\"(empty)\\"{tpl_tag}",
                                     rule.column, old_lbl
                                 ));
                                 dirty = true;
@@ -2392,7 +2392,7 @@ impl CleanQueryApp {
                                         let old_lbl = if prev_reason.is_empty() { "(empty)" } else { &prev_reason };
                                         let new_lbl = if rule.lossy_reason.is_empty() { "(empty)" } else { &rule.lossy_reason };
                                         audit_msgs.push(format!(
-                                            "Column '{}': lossy_reason: \"{}\" -> \"{}\"{tpl_tag}",
+                                            "Column '{}': lossy_reason: \\"{}\\" -> \\"{}\\"{tpl_tag}",
                                             rule.column, old_lbl, new_lbl
                                         ));
                                         dirty = true;
@@ -2492,7 +2492,7 @@ impl CleanQueryApp {
                                         let old_lbl = if prev_def.is_empty() { "(empty)" } else { &prev_def };
                                         let new_lbl = if rule.default_value.is_empty() { "(empty)" } else { &rule.default_value };
                                         audit_msgs.push(format!(
-                                            "Column '{}': default_value: \"{}\" -> \"{}\" (valid, applies as '{}'){tpl_tag}",
+                                            "Column '{}': default_value: \\"{}\\" -> \\"{}\\" (valid, applies as '{}'){tpl_tag}",
                                             rule.column, old_lbl, new_lbl, norm
                                         ));
                                     }
@@ -2503,7 +2503,7 @@ impl CleanQueryApp {
                                         let old_lbl = if prev_def.is_empty() { "(empty)" } else { &prev_def };
                                         let new_lbl = if rule.default_value.is_empty() { "(empty)" } else { &rule.default_value };
                                         audit_msgs.push(format!(
-                                            "Column '{}': default_value: \"{}\" -> \"{}\" (invalid: {}){tpl_tag}",
+                                            "Column '{}': default_value: \\"{}\\" -> \\"{}\\" (invalid: {}){tpl_tag}",
                                             rule.column, old_lbl, new_lbl, err
                                         ));
                                     }
@@ -2540,7 +2540,7 @@ impl CleanQueryApp {
                     });
                     if rule.date_format != prev_fmt {
                         audit_msgs.push(format!(
-                            "Column '{}': date_format: \"{}\" -> \"{}\"{tpl_tag}",
+                            "Column '{}': date_format: \\"{}\\" -> \\"{}\\"{tpl_tag}",
                             rule.column, prev_fmt, rule.date_format
                         ));
                     }
